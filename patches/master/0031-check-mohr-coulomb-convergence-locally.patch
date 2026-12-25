@@ -1,0 +1,361 @@
+From e3a618853a47422eef5087e971ba83a8ec4221a8 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Tue, 22 Dec 2026 13:38:34 -0700
+Subject: [PATCH] Check Mohr-Coulomb static convergence locally and after the
+ active set settles
+
+Static steps with a Mohr-Coulomb material (issues 020/021):
+
+1. While the set of yielding points settles, the force residual can rise
+   for many iterations before Newton converges (180-element crop: 20
+   iterations; full case A: 59, then quadratic convergence to the unique
+   solution). The stock divergence check (from iteration I_0 = 4, residual
+   above its value two iterations back, twice) cuts back during that
+   transient, and a held increment then repeats identically until too many
+   cutbacks. With default *CONTROLS, the divergence and slow-convergence
+   checks now start at iteration 60 and up to 80 iterations are allowed;
+   the force tolerance no longer loosens after I_P. User *CONTROLS are kept.
+
+2. The stock force test compares the largest residual with the model-wide
+   average force qam, which large far-field elements dominate; case A
+   accepted an increment whose residual next to the cavity reached 92 % of
+   cohesion. Each equation's residual is now compared with its local force
+   scale: the summed magnitudes of the element force contributions at that
+   degree of freedom (resultsmech), moved through MPCs like the forces.
+
+CCX_MC_STOCK_CONVERGENCE=1 restores the stock behaviour. Models without a
+Mohr-Coulomb material, other procedures and thermal steps are unchanged.
+
+Steps with *STATIC,RELAXATION (patch 0024) keep the stock controls and
+force test: there the relaxation's own equilibrium ratio decides. Without
+this, r160 relaxed to its equilibrium ratio and the local check then
+rejected the state, running 80 iterations before each cutback (issue 023,
+2026-12-23).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CalculiX.h         |  7 +++-
+ src/checkconvergence.c |  6 ++--
+ src/nonlingeo.c        | 78 +++++++++++++++++++++++++++++++++++++++++-
+ src/peeq_sen_dv.c      |  2 +-
+ src/peeq_sen_dx.c      |  2 +-
+ src/results.c          | 22 +++++++++++-
+ src/resultsmech.f      | 10 ++++--
+ src/resultsstr.c       |  2 +-
+ src/stress_sen_dv.c    |  2 +-
+ src/stress_sen_dx.c    |  2 +-
+ 10 files changed, 120 insertions(+), 13 deletions(-)
+
+diff --git a/src/CalculiX.h b/src/CalculiX.h
+index 2740281..cf1232a 100644
+--- a/src/CalculiX.h
++++ b/src/CalculiX.h
+@@ -4292,10 +4292,15 @@ void FORTRAN(resultsmech,(double *co,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+           ITG *kscale,ITG *list,ITG *ilist,double *smscale,ITG *mscalmethod,
+ 	  double *enerscal,double *t0g,double *t1g,ITG *islavelinv,
+ 	  double *aut,ITG *irowt,ITG *jqt,ITG *mortartrafoflag,
+-	  ITG *intscheme,double *physcon));
++	  ITG *intscheme,double *physcon,double *fnabs,ITG *calcul_fnabs));
+ 
+ void *resultsmechmt(ITG *i);
+ 
++/* Mohr-Coulomb local force scale (issues 020/021), defined in results.c */
++extern double *mc_fnabs,mc_fnabs_dummy[1];
++extern ITG mc_fnabs_on,mc_fnabs_off;
++extern double mc_local_ratio;
++
+ void *resultsmechmtstr(ITG *i);
+ 
+ void *resultsmechmt_se(ITG *i);
+diff --git a/src/checkconvergence.c b/src/checkconvergence.c
+index 582a0c9..3f2e486 100644
+--- a/src/checkconvergence.c
++++ b/src/checkconvergence.c
+@@ -150,8 +150,10 @@ void checkconvergence(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,
+   if(*ithermal<2){
+     //         number of iterations exceeding 1
+     if((*iit>1)&&
+-       //         force residual criterion satisfied (0.5 %)
+-       (ram[0]<=c1[0]*qam[0])&&
++       //         force residual criterion satisfied (0.5 %); Mohr-Coulomb static
++       //         steps compare each equation with its local force scale (0031)
++       ((mc_local_ratio>=0.)?(mc_local_ratio<=c1[0]):
++        (ram[0]<=c1[0]*qam[0]))&&
+        //         no significant change in contact elements
+        (*iflagact==0)&&
+        //         cetol criterion satisfied if *visco
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 70ffd3b..911304a 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -42,6 +42,47 @@
+ #include "pastix.h"
+ #endif
+ 
++/* Patch 0031 (issues 020/021): largest force residual relative to its local
++   force scale. fnabs holds, per node and direction, the summed magnitudes of
++   the element force contributions; MPC-dependent entries are moved to the
++   independent terms with absolute coefficients, as resultsforc moves forces. */
++
++static double mc_force_ratio(double *b,ITG neq0,double *fnabs,ITG *nactdof,
++                             ITG nk,ITG mt,ITG nmpc,ITG *ipompc,ITG *nodempc,
++                             double *coefmpc,char *labmpc,double floorscale){
++  ITG i,j,ist,node,ndir,index,eq;
++  double *s=NULL,forcempc,ratio=0.,scale;
++  NNEW(s,double,mt*nk);
++  for(i=0;i<mt*nk;i++) s[i]=fnabs[i];
++  for(i=0;i<nmpc;i++){
++    if(strcmp1(&labmpc[20*i],"FLUID")==0) continue;
++    ist=ipompc[i]-1;
++    node=nodempc[3*ist]-1;
++    ndir=nodempc[3*ist+1];
++    if((ndir<1)||(ndir>3)||(ndir>=mt)) continue;
++    forcempc=s[mt*node+ndir]/fabs(coefmpc[ist]);
++    s[mt*node+ndir]=0.;
++    index=nodempc[3*ist+2]-1;
++    while(index!=-1){
++      node=nodempc[3*index]-1;
++      ndir=nodempc[3*index+1];
++      if((ndir>=1)&&(ndir<mt)) s[mt*node+ndir]+=fabs(coefmpc[index])*forcempc;
++      index=nodempc[3*index+2]-1;
++    }
++  }
++  for(i=0;i<nk;i++){
++    for(j=1;(j<mt)&&(j<=3);j++){
++      eq=nactdof[mt*i+j];
++      if((eq<=0)||(eq>neq0)) continue;
++      scale=s[mt*i+j];
++      if(scale<floorscale) scale=floorscale;
++      if(fabs(b[eq-1])>ratio*scale) ratio=fabs(b[eq-1])/scale;
++    }
++  }
++  SFREE(s);
++  return ratio;
++}
++
+ #define max(a,b) ((a) >= (b) ? (a) : (b))
+ 
+ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+@@ -106,7 +147,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     memmpc_,mpcfree,icascade,maxlenmpc,*nodempc=NULL,*iaux=NULL,
+     *nodempcref=NULL,memmpcref_,mpcfreeref,*itg=NULL,*ineighe=NULL,
+     *ieg=NULL,ntg=0,ntr,*kontri=NULL,*nloadtr=NULL,idamping=0,
+-    *ipiv=NULL,ntri,newstep,mode=-1,noddiam=-1,nasym=0,im,mc_asym=0,mc_present=0,mcimat,mct,mcbase,
++    *ipiv=NULL,ntri,newstep,mode=-1,noddiam=-1,nasym=0,im,mc_asym=0,mc_present=0,mc_conv=0,mcimat,mct,mcbase,
+     ntrit,*inocs=NULL,*nacteq=NULL,*ipface=NULL,masslesslinear=0,
+     *nactdog=NULL,nteq,*itietri=NULL,*koncont=NULL,istrainfree=0,
+     ncont,ne0,nkon0,*ipkon=NULL,*kon=NULL,*ielorien=NULL,
+@@ -474,6 +515,34 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     }
+   }
+ 
++  /* Patch 0031 (issues 020/021). Static Mohr-Coulomb steps: (1) while the
++     yielding set settles, the force residual can rise for many iterations
++     before Newton converges, so the divergence and slow-convergence checks
++     start later and more iterations are allowed (default controls only);
++     (2) the force residual is accepted per equation against its local force
++     scale instead of the model-wide average qam, which large far-field
++     elements dominate. CCX_MC_STOCK_CONVERGENCE=1 restores stock behaviour.
++     Steps with *STATIC,RELAXATION keep the stock controls: there the
++     relaxation's own equilibrium ratio decides acceptance (issue 023). */
++  ITG mc_relax=0,mc_rsteps=0;double mc_ralpha=0.,mc_rratio=0.;
++  relax_get_config(&mc_relax,&mc_ralpha,&mc_rratio,&mc_rsteps);
++  if(mc_present&&!mc_relax&&(*nmethod==1)&&(*iexpl<=1)&&(*ithermal!=2)&&
++     !(getenv("CCX_MC_STOCK_CONVERGENCE")&&
++       strcmp(getenv("CCX_MC_STOCK_CONVERGENCE"),"1")==0)){
++    mc_conv=1;
++    if((ctrl[0]==4.5)&&(ctrl[1]==8.5)&&(ctrl[2]==9.5)&&(ctrl[3]==16.5)&&
++       (ctrl[4]==10.5)&&(ctrl[5]==4.5)&&(ctrl[6]==0.)&&(ctrl[7]==5.5)){
++      ctrl[0]=60.5;ctrl[1]=60.5;ctrl[2]=80.5;ctrl[3]=80.5;
++      i0ref=ctrl[0];irref=ctrl[1];icref=ctrl[3];
++      printf(" Mohr-Coulomb material: divergence checks from iteration 60,\n");
++      printf(" at most 80 iterations, force residual checked locally\n\n");
++    }else{
++      printf(" Mohr-Coulomb material: force residual checked locally\n\n");
++    }
++    NNEW(mc_fnabs,double,mt**nk);
++    mc_fnabs_on=1;
++  }
++
+   NNEW(xstiff,double,(long long)42*mi[0]**ne);
+   
+   /* allocating force fields */
+@@ -3957,6 +4026,12 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	  }
+ 	}
+ 	  
++	if(mc_conv&&(*ithermal!=2)){
++	  mc_local_ratio=mc_force_ratio(b,neq[0],mc_fnabs,nactdof,*nk,mt,
++					*nmpc,ipompc,nodempc,coefmpc,labmpc,
++					1.e-5*qam[0]);
++	}
++
+ 	/*   Divergence criteria for face-to-face penalty is different */
+ 	  
+ 	if(*mortar==1){
+@@ -4915,6 +4990,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   if((*nmethod==4)&&(*ithermal!=2)&&(*iexpl<=1)&&(icfd==0)){ SFREE(adblump);}
+   // MPADD end
+   
++  if(mc_conv){SFREE(mc_fnabs);mc_fnabs=NULL;mc_fnabs_on=0;mc_local_ratio=-1.;}
+   relax_free(&relax);
+   (*ttime)+=riks.active?time:(*tper);
+ 
+diff --git a/src/peeq_sen_dv.c b/src/peeq_sen_dv.c
+index 24b14eb..2b63a4d 100644
+--- a/src/peeq_sen_dv.c
++++ b/src/peeq_sen_dv.c
+@@ -84,7 +84,7 @@ void peeq_sen_dv(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+ 		       pslavsurf,pmastsurf,mortar,clearini,nea,neb,ielprop,
+ 		       prop,kscale,&list,ialnk,smscale,&mscalmethod,&enerscal,
+ 		       t0g,t1g,islavquadel,aut,irowt,jqt,
+-		       &mortartrafoflag,&intscheme,physcon));
++		       &mortartrafoflag,&intscheme,physcon,&mc_fnabs_dummy[0],&mc_fnabs_off));
+ 
+   /* extrapolating the stresses */
+ 
+diff --git a/src/peeq_sen_dx.c b/src/peeq_sen_dx.c
+index fbe51ec..0bc3356 100644
+--- a/src/peeq_sen_dx.c
++++ b/src/peeq_sen_dx.c
+@@ -84,7 +84,7 @@ void peeq_sen_dx(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+ 		       pslavsurf,pmastsurf,mortar,clearini,nea,neb,ielprop,
+ 		       prop,kscale,&list,ialdesi,smscale,&mscalmethod,
+ 		       &enerscal,t0g,t1g,islavquadel,aut,irowt,jqt,
+-		       &mortartrafoflag,&intscheme,physcon));
++		       &mortartrafoflag,&intscheme,physcon,&mc_fnabs_dummy[0],&mc_fnabs_off));
+ 
+   /* extrapolating the perturbed equivalent plastic strain */
+ 
+diff --git a/src/results.c b/src/results.c
+index f345f0a..a36a92a 100644
+--- a/src/results.c
++++ b/src/results.c
+@@ -26,6 +26,15 @@
+ 
+ static char *lakon1,*matname1,*sideload1;
+ 
++/* Local force scale for the Mohr-Coulomb convergence check (issues 020/021):
++   when mc_fnabs_on is set by the caller, results() also returns, per node and
++   direction, the sum of the magnitudes of the element force contributions. */
++double *mc_fnabs=NULL,mc_fnabs_dummy[1]={0.};
++ITG mc_fnabs_on=0,mc_fnabs_off=0;
++double mc_local_ratio=-1.;
++static double *fnabs1=NULL;
++static ITG calcul_fnabs1=0;
++
+ static ITG *kon1,*ipkon1,*ne1,*nelcon1,*nrhcon1,*nalcon1,*ielmat1,*ielorien1,
+   *norien1,*ntmat1_,*ithermal1,*iprestr1,*iperturb1,*iout1,*nmethod1,
+   *nplicon1,*nplkcon1,*npmat1_,*mi1,*ielas1,*icmd1,*ncmat1_,*nstate1_,
+@@ -201,6 +210,8 @@ void results(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+     NNEW(qa1,double,num_cpus*4);
+     NNEW(nal,ITG,num_cpus);
+     NNEW(energysms1,double,num_cpus);
++    calcul_fnabs1=((calcul_qa==1)&&(mc_fnabs_on==1)&&(mc_fnabs!=NULL));
++    if(calcul_fnabs1==1){NNEW(fnabs1,double,num_cpus*mt**nk);}
+ 
+     co1=co;kon1=kon;ipkon1=ipkon;lakon1=lakon;ne1=ne;v1=v;
+     stx1=stx;elcon1=elcon;nelcon1=nelcon;rhcon1=rhcon;
+@@ -248,6 +259,13 @@ void results(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+ 	fn[i]+=fn1[i+j*mt**nk];
+       }
+     }
++    if(calcul_fnabs1==1){
++      for(i=0;i<mt**nk;i++){
++        mc_fnabs[i]=fnabs1[i];
++        for(j=1;j<num_cpus;j++) mc_fnabs[i]+=fnabs1[i+j*mt**nk];
++      }
++      SFREE(fnabs1);
++    }
+     SFREE(fn1);SFREE(ithread);SFREE(neapar);SFREE(nebpar);
+ 	
+     /* determine the internal force */
+@@ -507,7 +525,9 @@ void *resultsmechmt(ITG *i){
+ 		       &nea,&neb,ielprop1,prop1,kscale1,&list1,ilist1,smscale1,
+ 		       mscalmethod1,&energysms1[indexnal],t0g1,t1g1,
+ 		       islavquadel1,aut1,irowt1,jqt1,mortartrafoflag1,
+-		       intscheme1,physcon1));
++		       intscheme1,physcon1,
++		       (calcul_fnabs1==1)?&fnabs1[indexfn]:&mc_fnabs_dummy[0],
++		       &calcul_fnabs1));
+ 
+   return NULL;
+ }
+diff --git a/src/resultsmech.f b/src/resultsmech.f
+index 4e0a973..586df85 100644
+--- a/src/resultsmech.f
++++ b/src/resultsmech.f
+@@ -28,7 +28,7 @@
+      &     pmastsurf,mortar,clearini,nea,neb,ielprop,prop,kscale,
+      &     list,ilist,smscale,mscalmethod,enerscal,t0g,t1g,
+      &     islavquadel,aut,irowt,jqt,mortartrafoflag,
+-     &     intscheme,physcon)
++     &     intscheme,physcon,fnabs,calcul_fnabs)
+ !     
+ !     calculates stresses and the material tangent at the integration
+ !     points and the internal forces at the nodes
+@@ -49,9 +49,9 @@
+      &     calcul_cauchy,calcul_qa,nopered,mortar,jfaces,igauss,
+      &     istrainfree,nlgeom_undo,list,ilist(*),m,j1,mscalmethod,
+      &     irowt(*),jqt(*),jqte(21),irowte(96),icmdcpy,length,id,
+-     &     islavquadel(*),node1,node2,j2,ii,mortartrafoflag
++     &     islavquadel(*),node1,node2,j2,ii,mortartrafoflag,calcul_fnabs
+ !     
+-      real*8 mcskew(15)
++      real*8 mcskew(15),fnabs(0:mi(2),*)
+       real*8 co(3,*),v(0:mi(2),*),shp(4,20),stiini(6,mi(1),*),
+      &     stx(6,mi(1),*),xl(3,20),vl(0:mi(2),20),stre(6),prop(*),
+      &     elcon(0:ncmat_,ntmat_,*),rhcon(0:1,ntmat_,*),xs2(3,7),
+@@ -1269,6 +1269,10 @@ c     Bernhardi end
+           do m1=1,nope
+             do m2=1,3
+               qa(1)=qa(1)+dabs(fn(m2,konl(m1))-q(m2,m1))
++!             local force scale per node (issues 020/021): the size of
++!             each element contribution, summed without cancellation
++              if(calcul_fnabs.eq.1) fnabs(m2,konl(m1))=
++     &             fnabs(m2,konl(m1))+dabs(fn(m2,konl(m1))-q(m2,m1))
+             enddo
+           enddo
+           nal=nal+3*nope
+diff --git a/src/resultsstr.c b/src/resultsstr.c
+index f2ed5b2..ed7978f 100644
+--- a/src/resultsstr.c
++++ b/src/resultsstr.c
+@@ -309,7 +309,7 @@ void *resultsmechmtstr(ITG *i){
+ 		       kscale1,&list,ilist,smscale1,&mscalmethod1,
+ 		       &energysms1[indexnal],
+ 		       t0g1,t1g1,islavquadel1,aut1,irowt1,jqt1,
+-		       &mortartrafoflag1,&intscheme1,physcon1));
++		       &mortartrafoflag1,&intscheme1,physcon1,&mc_fnabs_dummy[0],&mc_fnabs_off));
+ 
+   return NULL;
+ }
+diff --git a/src/stress_sen_dv.c b/src/stress_sen_dv.c
+index 005086a..8c0c4fb 100644
+--- a/src/stress_sen_dv.c
++++ b/src/stress_sen_dv.c
+@@ -86,7 +86,7 @@ void stress_sen_dv(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+ 		       pslavsurf,pmastsurf,mortar,clearini,nea,neb,ielprop,
+ 		       prop,kscale,&list,ialnk,smscale,&mscalmethod,&enerscal,
+ 		       t0g,t1g,islavquadel,aut,irowt,jqt,
+-		       &mortartrafoflag,&intscheme,physcon));
++		       &mortartrafoflag,&intscheme,physcon,&mc_fnabs_dummy[0],&mc_fnabs_off));
+ 
+   /* extrapolating the stresses */
+ 
+diff --git a/src/stress_sen_dx.c b/src/stress_sen_dx.c
+index a19e440..f976eef 100644
+--- a/src/stress_sen_dx.c
++++ b/src/stress_sen_dx.c
+@@ -85,7 +85,7 @@ void stress_sen_dx(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+ 		       pslavsurf,pmastsurf,mortar,clearini,nea,neb,ielprop,
+ 		       prop,kscale,&list,ialdesi,smscale,&mscalmethod,
+ 		       &enerscal,t0g,t1g,islavquadel,aut,irowt,jqt,
+-		       &mortartrafoflag,&intscheme,physcon));
++		       &mortartrafoflag,&intscheme,physcon,&mc_fnabs_dummy[0],&mc_fnabs_off));
+ 
+   /* extrapolating the stresses */
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,689 @@
+From 095030ed8d9d76fe1ec159be9414e6421cae90ac Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 26 Nov 2026 12:15:38 -0700
+Subject: [PATCH] Add frictionless eroding C3D8 contact to direct explicit
+ dynamics
+
+Rebuild active body boundaries after deletion, retire cached face identities, exclude local neighbours and tangent-side shadows, and assemble balanced node-to-face penalty forces with normal damping. Check combined contact/volume stability and search capture bounds. Preserve keyword parameters in restart properties and offer explicit mass-proportional damping for internal modes.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/Makefile.inc       |   1 +
+ src/allocation.f       |  13 +-
+ src/calinput.f         |   8 +-
+ src/elementdeletions.f | 187 ++++++++++++++++++++++++++---
+ src/erodingcontact.c   | 266 +++++++++++++++++++++++++++++++++++++++++
+ src/erosion.c          |   8 +-
+ src/erosion.h          |   6 +
+ src/nonlingeo.c        |  13 ++
+ 8 files changed, 477 insertions(+), 25 deletions(-)
+ create mode 100644 src/erodingcontact.c
+
+diff --git a/src/Makefile.inc b/src/Makefile.inc
+index b798c7e..82ebb1b 100644
+--- a/src/Makefile.inc
++++ b/src/Makefile.inc
+@@ -1073,6 +1073,7 @@ multi_rect.c \
+ multi_rectv.c \
+ multi_scal.c \
+ erosion.c \
++erodingcontact.c \
+ riksstop.c \
+ nonlingeo.c \
+ objectivemain_se.c \
+diff --git a/src/allocation.f b/src/allocation.f
+index 64f2d2d..32c8b52 100644
+--- a/src/allocation.f
++++ b/src/allocation.f
+@@ -39,7 +39,7 @@
+ !     
+       implicit none
+ !     
+-      logical erosionallocated
++      logical erosionallocated,contactallocated
+       logical igen,lin,frequency,cyclicsymmetry,composite,
+      &     tabular,massflow,beamgeneralsection,johnsoncook
+ !     
+@@ -83,6 +83,7 @@
+ !     mi(3): # of layers in the elements
+ !     
+       erosionallocated=.false.
++      contactallocated=.false.
+       icfd=-1
+ !     
+       ier=0
+@@ -844,6 +845,16 @@ c          endif
+         mi(2)=max(mi(2),5)
+         call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
+      &       ipoinp,inp,ipoinpc)
++      elseif(textpart(1)(1:15).eq.'*ERODINGCONTACT') then
++        if(.not.contactallocated) then
++          nprop_=nprop_+24*ne_
++          contactallocated=.true.
++        endif
++        do
++          call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
++     &      ipoinp,inp,ipoinpc)
++          if((istat.lt.0).or.(key.eq.1)) exit
++        enddo
+       elseif(textpart(1)(1:16).eq.'*ELEMENTDELETION') then
+         if(.not.erosionallocated) then
+           nprop_=nprop_+16*ne_
+diff --git a/src/calinput.f b/src/calinput.f
+index bf8506d..6ab40f2 100644
+--- a/src/calinput.f
++++ b/src/calinput.f
+@@ -633,6 +633,11 @@ c
+      &       isolver,istep,istat,n,tinc,tper,tmin,tmax,idrct,
+      &       ithermal,iline,ipol,inl,ipoinp,inp,alpha,mei,fei,
+      &       ipoinpc,ctrl,ttime,ier)
++!     
++      elseif(textpart(1)(1:15).eq.'*ERODINGCONTACT') then
++        call erodingcontacts(inpc,textpart,set,istartset,
++     &    iendset,ialset,nset,lakon,ielprop,nprop,nprop_,prop,
++     &    istep,istat,n,iline,ipol,inl,ipoinp,inp,ipoinpc,ier)
+ !     
+       elseif(textpart(1)(1:16).eq.'*ELEMENTDELETION') then
+         call elementdeletions(inpc,textpart,set,istartset,
+@@ -1722,7 +1727,8 @@ c      write(*,*)
+       if(nprop.gt.0) then
+         do i=1,ne
+           if(ielprop(i).lt.0) cycle
+-          if(prop(ielprop(i)+1).ne.-9008.d0) cycle
++          if((prop(ielprop(i)+1).ne.-9008.d0).and.
++     &       (prop(ielprop(i)+1).ne.-9009.d0)) cycle
+           if((nmethod.ne.4).or.(iexpl.le.1).or.
+      &       (idrct.ne.1)) then
+             write(*,*) '*ERROR: ELEMENT DELETION requires',
+diff --git a/src/elementdeletions.f b/src/elementdeletions.f
+index 5878a82..d49f14c 100644
+--- a/src/elementdeletions.f
++++ b/src/elementdeletions.f
+@@ -100,7 +100,7 @@
+       subroutine erosionproperty(element,lakon,ielprop,nprop,
+      &  nprop_,prop,kind,limit,fraction,jacobian,ier)
+       implicit none
+-      integer element,ielprop(*),nprop,nprop_,kind,ier,i
++      integer element,ielprop(*),nprop,nprop_,kind,ier,i,index
+       character*8 lakon(*)
+       real*8 prop(*),limit,fraction,jacobian
+       if(lakon(element).ne.'C3D8    ') then
+@@ -108,34 +108,183 @@
+         ier=1
+         return
+       endif
+-      if(ielprop(element).ge.0) then
+-        write(*,*) '*ERROR: conflicting/duplicate element properties'
++      index=ielprop(element)
++      if(index.ge.0) then
++        if((prop(index+1).ne.-9009.d0).or.
++     &     (prop(index+2).ne.0.d0)) then
++          write(*,*) '*ERROR: conflicting/duplicate element properties'
++          ier=1
++          return
++        endif
++      else
++        if(nprop+16.gt.nprop_) then
++          write(*,*) '*ERROR: insufficient deletion property allocation'
++          ier=1
++          return
++        endif
++        index=nprop
++        ielprop(element)=index
++        do i=1,16
++          prop(index+i)=0.d0
++        enddo
++        prop(index+1)=-9008.d0
++        nprop=nprop+16
++      endif
++      prop(index+2)=kind
++      prop(index+3)=limit
++      prop(index+4)=fraction
++      prop(index+5)=jacobian
++      return
++      end
++
++      subroutine writeerosion(istep,iinc,time,element,mass,p,kinetic)
++      implicit none
++      integer istep,iinc,element
++      real*8 time,mass,p(3),kinetic
++      write(5,'(a,2(1x,i8),1x,es22.14,1x,i10,5(1x,es22.14))')
++     &  '# EROSION',istep,iinc,time,element,mass,p(1),p(2),p(3),kinetic
++      return
++      end
++
++      subroutine erodingcontacts(inpc,textpart,set,istartset,
++     &  iendset,ialset,nset,lakon,ielprop,nprop,nprop_,prop,
++     &  istep,istat,n,iline,ipol,inl,ipoinp,inp,ipoinpc,ier)
++      implicit none
++      character*1 inpc(*)
++      character*8 lakon(*)
++      character*81 set(*),elset
++      character*132 textpart(16)
++      integer istartset(*),iendset(*),ialset(*),nset,ielprop(*),
++     &  nprop,nprop_,istep,istat,n,iline,ipol,inl,ipoinp(2,*),
++     &  inp(3,*),ipoinpc(0:*),ier,kind,i,j,k,ipos,iset,key
++      real*8 prop(*),limit,fraction,jacobian,drag
++      if(istep.gt.0) then
++        write(*,*) '*ERROR: ERODING CONTACT belongs before steps'
++        ier=1
++        return
++      endif
++      elset=' '
++      kind=1
++      do i=2,n
++        if(textpart(i)(1:6).eq.'ELSET=') then
++          elset=textpart(i)(7:86)
++          ipos=index(elset,' ')
++          elset(ipos:ipos)='E'
++        else
++          write(*,*) '*ERROR: unknown ERODING CONTACT parameter'
++          ier=1
++          return
++        endif
++      enddo
++      iset=0
++      do i=1,nset
++        if(set(i).eq.elset) iset=i
++      enddo
++      if(iset.eq.0) then
++        write(*,*) '*ERROR: ERODING CONTACT requires a valid ELSET'
+         ier=1
+         return
+       endif
+-      if(nprop+16.gt.nprop_) then
+-        write(*,*) '*ERROR: insufficient deletion property allocation'
++      call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
++     &  ipoinp,inp,ipoinpc)
++      if((istat.lt.0).or.(key.eq.1)) then
++        write(*,*) '*ERROR: ERODING CONTACT data are required'
+         ier=1
+         return
+       endif
+-      ielprop(element)=nprop
+-      do i=1,16
+-        prop(nprop+i)=0.d0
++      read(textpart(1),'(f20.0)',iostat=istat) limit
++      if(istat.ne.0) goto 900
++      fraction=0.d0
++      jacobian=0.d0
++      if(textpart(2).ne.' ') then
++        read(textpart(2),'(f20.0)',iostat=istat) fraction
++        if(istat.ne.0) goto 900
++      endif
++      if(textpart(3).ne.' ') then
++        read(textpart(3),'(f20.0)',iostat=istat) jacobian
++        if(istat.ne.0) goto 900
++      endif
++      if(.not.(limit.gt.0.d0)) goto 900
++      if(.not.((fraction.ge.0.d0).and.(fraction.le.1.d0)))
++     &  goto 900
++      if(.not.(jacobian.gt.0.d0)) goto 900
++      drag=0.d0
++      if(textpart(4).ne.' ') then
++        read(textpart(4),'(f20.0)',iostat=istat) drag
++        if(istat.ne.0) goto 900
++      endif
++      if(.not.(drag.ge.0.d0)) goto 900
++      if(n.gt.4) goto 900
++      do j=istartset(iset),iendset(iset)
++        if(ialset(j).gt.0) then
++          call contactproperty(ialset(j),lakon,ielprop,nprop,
++     &      nprop_,prop,kind,limit,fraction,jacobian,drag,ier)
++          if(ier.ne.0) return
++        else
++          k=ialset(j-2)
++          do
++            k=k-ialset(j)
++            if(k.ge.ialset(j-1)) exit
++            call contactproperty(k,lakon,ielprop,nprop,
++     &        nprop_,prop,kind,limit,fraction,jacobian,drag,ier)
++            if(ier.ne.0) return
++          enddo
++        endif
+       enddo
+-      prop(nprop+1)=-9008.d0
+-      prop(nprop+2)=kind
+-      prop(nprop+3)=limit
+-      prop(nprop+4)=fraction
+-      prop(nprop+5)=jacobian
+-      nprop=nprop+16
++      call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
++     &  ipoinp,inp,ipoinpc)
++      if((istat.ge.0).and.(key.ne.1)) then
++        write(*,*) '*ERROR: ERODING CONTACT takes one data line'
++        ier=1
++      endif
++      return
++ 900  write(*,*) '*ERROR: invalid ERODING CONTACT data'
++      ier=1
+       return
+       end
+ 
+-      subroutine writeerosion(istep,iinc,time,element,mass,p,kinetic)
++
++      subroutine contactproperty(element,lakon,ielprop,nprop,
++     &  nprop_,prop,kind,stiffness,damping,band,drag,ier)
+       implicit none
+-      integer istep,iinc,element
+-      real*8 time,mass,p(3),kinetic
+-      write(5,'(a,2(1x,i8),1x,es22.14,1x,i10,5(1x,es22.14))')
+-     &  '# EROSION',istep,iinc,time,element,mass,p(1),p(2),p(3),kinetic
++      integer element,ielprop(*),nprop,nprop_,kind,ier,i,old
++      character*8 lakon(*)
++      real*8 prop(*),stiffness,damping,band,drag,saved(16)
++      if(lakon(element).ne.'C3D8    ') then
++        write(*,*) '*ERROR: ERODING CONTACT currently requires C3D8'
++        ier=1
++        return
++      endif
++      old=ielprop(element)
++      saved=0.d0
++      if(old.ge.0) then
++        if(prop(old+1).ne.-9008.d0) then
++          write(*,*) '*ERROR: conflicting/duplicate contact properties'
++          ier=1
++          return
++        endif
++        do i=1,16
++          saved(i)=prop(old+i)
++        enddo
++      endif
++      if(nprop+24.gt.nprop_) then
++        write(*,*) '*ERROR: insufficient contact property allocation'
++        ier=1
++        return
++      endif
++      ielprop(element)=nprop
++      do i=1,24
++        prop(nprop+i)=0.d0
++      enddo
++      do i=1,16
++        prop(nprop+i)=saved(i)
++      enddo
++      prop(nprop+1)=-9009.d0
++      prop(nprop+17)=1.d0
++      prop(nprop+18)=stiffness
++      prop(nprop+19)=damping
++      prop(nprop+20)=band
++      prop(nprop+21)=drag
++      nprop=nprop+24
+       return
+       end
+diff --git a/src/erodingcontact.c b/src/erodingcontact.c
+new file mode 100644
+index 0000000..73505c5
+--- /dev/null
++++ b/src/erodingcontact.c
+@@ -0,0 +1,266 @@
++/* Frictionless eroding C3D8 contact, GPL-2.0-or-later. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include "CalculiX.h"
++#include "erosion.h"
++
++typedef struct { ITG key[4],node[4],element; } ErodingFace;
++typedef struct {
++  ErodingFace *face;
++  ITG count,*head,*next,*element,*slave,*stamp,*selected;
++  ITG *shead,*snext,*sface;
++  double *normals;
++  double stiffness,damping,band,mass_damping,*position,*last,*rows,*drows;
++  ITG *participating;
++  ITG have_last;
++  FILE *ledger;
++} ErodingContact;
++static char previous_contact_ledger[256]="";
++static const ITG faces[6][4]={{0,3,2,1},{4,5,6,7},{0,1,5,4},
++                             {1,2,6,5},{2,3,7,6},{3,0,4,7}};
++static void contact_error(const char *s){
++  fprintf(stderr,"\n *ERROR in ERODING CONTACT: %s\n",s);exit(201);
++}
++static void *contact_array(size_t count,size_t size){
++  void *p=calloc(count?count:1,size);
++  if(!p) contact_error("allocation failed");
++  return p;
++}
++static double *contact_property(Erosion *e,ITG element){
++  ITG p=e->m.ielprop[element];
++  if(p<0||e->m.prop[p]!=-9009.||e->m.prop[p+16]!=1.) return NULL;
++  return e->m.prop+p;
++}
++static int compare_face(const void *a,const void *b){
++  const ErodingFace *x=a,*y=b;ITG i;
++  for(i=0;i<4;i++) if(x->key[i]!=y->key[i]) return x->key[i]<y->key[i]?-1:1;
++  return 0;
++}
++static void rebuild_contact(Erosion *e){
++  ErodingContact *c=e->contact;ITG element,side,a,i,j,n=0,link=0;
++  ErodingFace *all=contact_array((size_t)6*e->m.ne,sizeof(*all));
++  memset(c->slave,0,(size_t)e->m.nk*sizeof(ITG));
++  memset(c->participating,0,(size_t)e->m.nk*sizeof(ITG));
++  for(i=0;i<e->m.nk;i++) c->selected[i]=-1;
++  for(i=0;i<e->m.nk;i++) c->head[i]=c->shead[i]=-1;
++  for(element=0;element<e->m.ne;element++) if(e->m.ipkon[element]>=0){
++    for(a=0;a<8;a++){
++      ITG node=e->m.kon[e->offset[element]+a]-1;
++      c->element[link]=element;c->next[link]=c->head[node];c->head[node]=link++;
++      if(contact_property(e,element)) c->participating[node]=1;
++    }
++    for(side=0;side<6;side++){
++      ErodingFace *f=all+n++;f->element=element;
++      for(a=0;a<4;a++) f->key[a]=f->node[a]=e->m.kon[e->offset[element]+faces[side][a]]-1;
++      for(i=1;i<4;i++) for(j=i;j>0&&f->key[j]<f->key[j-1];j--){
++        ITG swap=f->key[j];f->key[j]=f->key[j-1];f->key[j-1]=swap;
++      }
++    }
++  }
++  qsort(all,n,sizeof(*all),compare_face);c->count=0;
++  for(i=0;i<n;i=j){
++    for(j=i+1;j<n&&compare_face(all+i,all+j)==0;j++);
++    if(j-i>2) contact_error("nonmanifold C3D8 face");
++    if(j-i==1&&contact_property(e,all[i].element)){
++      c->face[c->count++]=all[i];
++      for(a=0;a<4;a++) c->slave[all[i].node[a]]=1;
++    }
++  }
++  link=0;
++  for(i=0;i<c->count;i++) for(a=0;a<4;a++){
++    ITG node=c->face[i].node[a];
++    c->sface[link]=i;c->snext[link]=c->shead[node];c->shead[node]=link++;
++  }
++  free(all);
++}
++void erodingcontact_prepare(Erosion *e){
++  ITG element;ErodingContact *c=NULL;char filename[256];
++  if(!e->enabled) return;
++  for(element=0;element<e->m.ne;element++){
++    double *p=contact_property(e,element);
++    if(!p) continue;
++    if(!isfinite(p[17])||p[17]<=0.||!isfinite(p[18])||p[18]<0.||p[18]>1.||
++       !isfinite(p[19])||p[19]<=0.||!isfinite(p[20])||p[20]<0.)
++      contact_error("invalid stiffness, damping ratio, search band or mass damping");
++    if(!c){
++      c=contact_array(1,sizeof(*c));e->contact=c;
++      c->stiffness=p[17];c->damping=p[18];c->band=p[19];
++      c->mass_damping=p[20];
++    }else if(c->stiffness!=p[17]||c->damping!=p[18]||c->band!=p[19]||c->mass_damping!=p[20])
++      contact_error("all participating sets must use identical contact parameters");
++  }
++  if(!c) return;
++  c->face=contact_array((size_t)6*e->m.ne,sizeof(ErodingFace));
++  c->head=contact_array(e->m.nk,sizeof(ITG));c->slave=contact_array(e->m.nk,sizeof(ITG));
++  c->stamp=contact_array(e->m.nk,sizeof(ITG));
++  c->participating=contact_array(e->m.nk,sizeof(ITG));
++  c->selected=contact_array(e->m.nk,sizeof(ITG));
++  c->shead=contact_array(e->m.nk,sizeof(ITG));
++  c->snext=contact_array((size_t)24*e->m.ne,sizeof(ITG));
++  c->sface=contact_array((size_t)24*e->m.ne,sizeof(ITG));
++  c->normals=contact_array((size_t)36*e->m.ne,sizeof(double));
++  c->next=contact_array((size_t)8*e->m.ne,sizeof(ITG));c->element=contact_array((size_t)8*e->m.ne,sizeof(ITG));
++  c->position=contact_array((size_t)3*e->m.nk,sizeof(double));c->last=contact_array((size_t)3*e->m.nk,sizeof(double));
++  c->rows=contact_array((size_t)3*e->m.nk,sizeof(double));c->drows=contact_array((size_t)3*e->m.nk,sizeof(double));
++  snprintf(filename,sizeof(filename),"%s.eroding-contact",e->job);
++  c->ledger=fopen(filename,strcmp(previous_contact_ledger,filename)==0?"ab":"wb");
++  strcpy(previous_contact_ledger,filename);if(!c->ledger) contact_error("cannot open contact ledger");
++  fprintf(c->ledger,"# C step inc evaluation_time faces pairs penetration spring_energy dissipation_power dt_limit free_fx free_fy free_fz\n");
++  rebuild_contact(e);
++  printf(" ERODING CONTACT: nodal stiffness %.12g, damping ratio %.12g, search band %.12g\n",
++         c->stiffness,c->damping,c->band);
++  printf(" ERODING CONTACT: optional mass-proportional damping rate %.12g\n",c->mass_damping);
++}
++static double dot(const double *a,const double *b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
++static void triangle_normal(const double *a,const double *b,const double *d,double *normal){
++  double ab[3],ad[3],norm;ITG k;
++  for(k=0;k<3;k++){ab[k]=b[k]-a[k];ad[k]=d[k]-a[k];}
++  for(k=0;k<3;k++) normal[k]=ab[(k+1)%3]*ad[(k+2)%3]-ab[(k+2)%3]*ad[(k+1)%3];
++  norm=sqrt(dot(normal,normal));if(!isfinite(norm)||norm<=0.) contact_error("degenerate contact triangle");
++  for(k=0;k<3;k++) normal[k]/=norm;
++}
++static ITG opposing_surface(ErodingContact *c,ITG node,const double *normal){
++  ITG link,t;
++  for(link=c->shead[node];link>=0;link=c->snext[link]) for(t=0;t<2;t++)
++    if(dot(normal,c->normals+6*c->sface[link]+3*t)<-1.e-6) return 1;
++  return 0;
++}
++static ITG project_triangle(const double *point,const double *a,const double *b,const double *d,
++                            double *gap,double *normal,double *weight){
++  double ab[3],ad[3],ap[3],norm,aa,bb,cc,u,v,den;ITG k;
++  for(k=0;k<3;k++){ab[k]=b[k]-a[k];ad[k]=d[k]-a[k];ap[k]=point[k]-a[k];}
++  for(k=0;k<3;k++) normal[k]=ab[(k+1)%3]*ad[(k+2)%3]-ab[(k+2)%3]*ad[(k+1)%3];
++  norm=sqrt(dot(normal,normal));if(!isfinite(norm)||norm<=0.) contact_error("degenerate contact triangle");
++  for(k=0;k<3;k++) normal[k]/=norm;
++  *gap=dot(ap,normal);aa=dot(ab,ab);bb=dot(ab,ad);cc=dot(ad,ad);den=aa*cc-bb*bb;
++  if(!isfinite(den)||den<=0.) contact_error("degenerate triangle projection");
++  u=(cc*dot(ab,ap)-bb*dot(ad,ap))/den;v=(aa*dot(ad,ap)-bb*dot(ab,ap))/den;
++  weight[0]=1.-u-v;weight[1]=u;weight[2]=v;
++  for(k=0;k<3;k++) if(weight[k]<-1.e-10) return 0;
++  for(k=0;k<3;k++) weight[k]=fmax(0.,weight[k]);
++  norm=weight[0]+weight[1]+weight[2];for(k=0;k<3;k++) weight[k]/=norm;
++  return 1;
++}
++void erodingcontact_force(Erosion *e,const double *u,const double *velocity,double *external,
++                          double dt,double bulk_dt,ITG step,ITG inc,double time){
++  ErodingContact *c=e->contact;ITG node,k,a,f,t,link,pairs=0;
++  double penetration=0.,energy=0.,power=0.,freeforce[3]={0.},maxrow=0.,maxdrow=0.,limit;
++  if(!c) return;
++  if(e->changed) rebuild_contact(e);
++  memset(c->rows,0,(size_t)3*e->m.nk*sizeof(double));
++  memset(c->drows,0,(size_t)3*e->m.nk*sizeof(double));
++  memset(c->stamp,0,(size_t)e->m.nk*sizeof(ITG));
++  for(node=0;node<e->m.nk;node++) for(k=0;k<3;k++){
++    double x=e->m.co[3*node+k]+u[e->m.mt*node+k+1];
++    if(!isfinite(x)) contact_error("nonfinite contact position");
++    if(c->have_last&&e->nodal_mass[node]>0.&&fabs(x-c->last[3*node+k])>c->band/8.)
++      contact_error("nodal travel exceeds search capture bound; reduce the direct time increment");
++    c->position[3*node+k]=x;
++  }
++  for(f=0;f<c->count;f++) for(t=0;t<2;t++){
++    ITG *nodes=c->face[f].node;
++    triangle_normal(c->position+3*nodes[0],c->position+3*nodes[t+1],
++                    c->position+3*nodes[t+2],c->normals+6*f+3*t);
++  }
++  /* Optional physical mass-proportional damping, explicitly requested by
++     the fourth input field. It acts on participating active nodes, including
++     internal vibration modes that frictionless normal damping cannot remove. */
++  for(node=0;node<e->m.nk;node++) if(c->participating[node]&&e->nodal_mass[node]>0.)
++    for(k=0;k<3;k++){
++      ITG dof=e->m.nactdof[e->m.mt*node+k+1];
++      double speed=velocity[e->m.mt*node+k+1];
++      double force=-c->mass_damping*e->nodal_mass[node]*speed;
++      if(dof>0){
++        external[dof-1]+=force;freeforce[k]+=force;
++        power+=c->mass_damping*e->nodal_mass[node]*speed*speed;
++        c->drows[3*node+k]+=c->mass_damping;
++      }
++    }
++  for(node=0;node<e->m.nk;node++) if(c->slave[node]&&e->nodal_mass[node]>0.){
++    ITG bestnodes[3]={0},bestface=-1,locked=0;double best=c->band,gap=0.,normal[3]={0.},weight[3]={0.};
++    /* Exclude every face sharing any node with the slave's active one-ring. */
++    for(link=c->head[node];link>=0;link=c->next[link]) for(a=0;a<8;a++)
++      c->stamp[e->m.kon[e->offset[c->element[link]]+a]-1]=node+1;
++    for(f=0;f<c->count;f++){
++      ErodingFace *face=c->face+f;ITG skip=0;
++      for(a=0;a<4;a++) if(c->stamp[face->node[a]]==node+1) skip=1;
++      if(skip) continue;
++      /* Bounding-box rejection precedes the two exact triangle projections. */
++      for(k=0;k<3;k++){
++        double lo=1.e300,hi=-1.e300,x=c->position[3*node+k];
++        for(a=0;a<4;a++){double y=c->position[3*face->node[a]+k];lo=fmin(lo,y);hi=fmax(hi,y);}
++        if(x<lo-c->band||x>hi+c->band) skip=1;
++      }
++      if(skip) continue;
++      for(t=0;t<2;t++){
++        ITG nodes[3]={face->node[0],face->node[t+1],face->node[t+2]};
++        double g,n[3],w[3];
++        ITG hit=project_triangle(c->position+3*node,c->position+3*nodes[0],c->position+3*nodes[1],
++                                c->position+3*nodes[2],&g,n,w);
++        if(hit&&!opposing_surface(c,node,n)) hit=0;
++        ITG retained=hit&&f==c->selected[node]&&g<=0.&&fabs(g)<c->band;
++        /* Retain an entered face through contact, including its quad's
++           diagonal. This avoids switching to a tangent side face at corners.
++           Topology rebuild retires these face identities immediately. */
++        if(hit&&(retained||(!locked&&fabs(g)<best))){
++          best=fabs(g);gap=g;bestface=f;memcpy(bestnodes,nodes,sizeof(nodes));
++          memcpy(normal,n,sizeof(n));memcpy(weight,w,sizeof(w));
++          if(retained) locked=1;
++        }
++      }
++    }
++    c->selected[node]=bestface;
++    if(bestface>=0){
++      ITG nodes[4]={node,bestnodes[0],bestnodes[1],bestnodes[2]};
++      double weights[4]={1.,-weight[0],-weight[1],-weight[2]},q[12],invmass=0.,speed=0.;
++      double stiffness=.5*c->stiffness,damping,force,spring,sum=0.;
++      for(a=0;a<4;a++) for(k=0;k<3;k++){
++        ITG dof=e->m.nactdof[e->m.mt*nodes[a]+k+1];
++        double d=weights[a]*normal[k];speed+=d*velocity[e->m.mt*nodes[a]+k+1];
++        q[3*a+k]=dof>0?d/sqrt(e->nodal_mass[nodes[a]]):0.;
++        invmass+=q[3*a+k]*q[3*a+k];sum+=fabs(q[3*a+k]);
++      }
++      damping=invmass>0.?2.*c->damping*sqrt(stiffness/invmass):0.;
++      /* Include approaching candidates in the spectral bounds before impact. */
++      for(a=0;a<4;a++) for(k=0;k<3;k++){
++        double bound=fabs(q[3*a+k])*sum;
++        c->rows[3*nodes[a]+k]+=stiffness*bound;c->drows[3*nodes[a]+k]+=damping*bound;
++      }
++      if(gap>=0.) continue;
++      spring=-stiffness*gap;force=fmax(0.,spring-damping*speed);
++      pairs++;penetration=fmax(penetration,-gap);energy+=.5*stiffness*gap*gap;
++      power+=fmax(0.,-(force-spring)*speed);
++      for(a=0;a<4;a++) for(k=0;k<3;k++){
++        ITG dof=e->m.nactdof[e->m.mt*nodes[a]+k+1];double value=force*weights[a]*normal[k];
++        if(dof>0){external[dof-1]+=value;freeforce[k]+=value;}
++      }
++    }
++  }
++  for(node=0;node<3*e->m.nk;node++){
++    maxrow=fmax(maxrow,c->rows[node]);maxdrow=fmax(maxdrow,c->drows[node]);
++  }
++  /* Conservative row-sum bounds for mass-scaled stiffness and damping,
++     combined with the retained-volume Courant estimate; alpha must be zero. */
++  {
++    double omega2=maxrow+(bulk_dt>0.?4./(bulk_dt*bulk_dt):0.);
++    limit=omega2+maxdrow>0.?1.6/(sqrt(omega2+.25*maxdrow*maxdrow)+.5*maxdrow):1.e30;
++  }
++  if(!isfinite(limit)||limit<=0.) contact_error("invalid combined stability estimate");
++  if(dt>limit*(1.+1.e-12)){
++    fprintf(stderr," ERODING CONTACT combined stable increment %.17g; requested %.17g\n",limit,dt);
++    contact_error("direct time increment exceeds combined contact/volume stability bound");
++  }
++  fprintf(c->ledger,"C %" ITGFORMAT " %" ITGFORMAT " %.17g %" ITGFORMAT " %" ITGFORMAT " %.17g %.17g %.17g %.17g %.17g %.17g %.17g\n",
++          step,inc,time,c->count,pairs,penetration,energy,power,limit,freeforce[0],freeforce[1],freeforce[2]);
++  fflush(c->ledger);memcpy(c->last,c->position,(size_t)3*e->m.nk*sizeof(double));c->have_last=1;
++}
++void erodingcontact_cleanup(Erosion *e){
++  ErodingContact *c=e->contact;if(!c) return;
++  fclose(c->ledger);free(c->face);free(c->head);free(c->next);free(c->element);
++  free(c->slave);free(c->stamp);free(c->selected);free(c->position);free(c->last);free(c->rows);free(c->drows);
++  free(c->shead);free(c->snext);free(c->sface);free(c->normals);
++  free(c->participating);
++  free(c);e->contact=NULL;
++}
+diff --git a/src/erosion.c b/src/erosion.c
+index a2828d8..eebe749 100644
+--- a/src/erosion.c
++++ b/src/erosion.c
+@@ -22,7 +22,7 @@ static double *properties(Erosion *e,ITG element){
+   ITG index;
+   if(!e->m.ielprop||!e->m.prop) return NULL;
+   index=e->m.ielprop[element];
+-  if(index<0||e->m.prop[index]!=-9008.) return NULL;
++  if(index<0||(e->m.prop[index]!=-9008.&&e->m.prop[index]!=-9009.)) return NULL;
+   return &e->m.prop[index];
+ }
+ static double determinant(const double a[3][3]){
+@@ -123,8 +123,8 @@ void erosion_prepare(Erosion *e,const ErosionMesh *m,const char *job){
+     e->offset[element]=m->ipkon[element]>=0?m->ipkon[element]:-2-m->ipkon[element];
+     e->was_active[element]=m->ipkon[element]>=0;
+     if(p){
+-      if(!isfinite(p[2])||p[2]<=0.||!isfinite(p[3])||p[3]<=0.||p[3]>1.||
+-         !isfinite(p[4])||p[4]<0.||p[4]>=1.) erosion_error("invalid deletion properties");
++      if(p[1]!=0.&&(!isfinite(p[2])||p[2]<=0.||!isfinite(p[3])||p[3]<=0.||p[3]>1.||
++         !isfinite(p[4])||p[4]<0.||p[4]>=1.)) erosion_error("invalid deletion properties");
+       if(p[5]!=0.&&e->was_active[element]) erosion_error("an eroded element cannot be reactivated");
+       imat=m->ielmat[m->matstride*element]-1;
+       if(imat<0) erosion_error("missing material assignment");
+@@ -207,7 +207,7 @@ ITG erosion_accept(Erosion *e,double *diagonal,const double *u,const double *sta
+   if(!e->enabled) return 0;
+   for(element=0;element<e->m.ne;element++){
+     double *p=properties(e,element);
+-    if(p&&e->m.ipkon[element]>=0&&(ITG)p[1]!=3){
++    if(p&&e->m.ipkon[element]>=0&&(ITG)p[1]>0&&(ITG)p[1]!=3){
+       failed=0;maximum=-1.e300;
+       for(point=0;point<8;point++){
+         value=(ITG)p[1]==1?state[e->m.nstate*(e->m.mint*element+point)]:principal_strain(e,element,u,point);
+diff --git a/src/erosion.h b/src/erosion.h
+index 737b1a7..711d8b9 100644
+--- a/src/erosion.h
++++ b/src/erosion.h
+@@ -17,6 +17,7 @@ typedef struct {
+   ITG *was_active,*offset;
+   double *element_mass,*nodal_mass,*original_mass;
+   double time;
++  void *contact;
+   FILE *ledger,*frd;
+   ITG frd_counter,frd_frames;
+   char job[160];
+@@ -24,6 +25,11 @@ typedef struct {
+ 
+ void FORTRAN(writeerosion,(ITG *step,ITG *inc,double *time,ITG *element,
+                            double *mass,double *momentum,double *kinetic));
++void erodingcontact_prepare(Erosion *e);
++void erodingcontact_force(Erosion *e,const double *u,const double *velocity,
++                         double *external,double dt,double bulk_dt,
++                         ITG step,ITG inc,double time);
++void erodingcontact_cleanup(Erosion *e);
+ void erosion_prepare(Erosion *e,const ErosionMesh *mesh,const char *job);
+ void erosion_check_mass(Erosion *e,const double *diagonal);
+ void erosion_arm(Erosion *e,ITG armed,ITG step,ITG inc,double time);
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 3c00249..84b5373 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -1435,6 +1435,14 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       
+     else{
+ 
++      erodingcontact_prepare(&erosion);
++      if(erosion.contact){
++        if(alpha[0]!=0.) riks_error("ERODING CONTACT requires DYNAMIC,ALPHA=0");
++        for(i=0;i<*nboun;i++) if(iamboun[i]!=0||xboun[i]!=xbounold[i])
++          riks_error("ERODING CONTACT requires constant supports without amplitudes");
++        erodingcontact_force(&erosion,vold,veold,fext,0.,dtvol,*istep,0,*ttime);
++      }
++
+       /* explicit dynamics; no selective mass scaling
+          (at most spring scaling) */
+       
+@@ -2752,6 +2760,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 			  pslavsurf,pmastsurf,&reltime,&nasym));
+       }
+ 
++        erodingcontact_force(&erosion,vold,veold,fext,dtime,dtvol,
++                             *istep,iinc,*ttime+time-dtime);
+       /* calculating the residual (RHS of equation system) */
+ 
+       if(*mortar!=-1){
+@@ -3757,6 +3767,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 				    alpha,smscale,&dtset,&mscalmethod,mortar,
+ 				    jobnamef));
+         printf(" ELEMENT DELETION: retained-volume stable increment %.12g\n",dtvol);
++        erodingcontact_force(&erosion,vold,veold,fext,dtime,dtvol,
++                             *istep,iinc,*ttime+time);
+         erosion_acceleration(&erosion,adb,f,fext,veold,accold);
+       }
+       erosion_mask(&erosion,b,veold,accold);
+@@ -4370,6 +4382,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     }
+   }
+   
++  erodingcontact_cleanup(&erosion);
+   erosion_cleanup(&erosion);
+   riks_cleanup(&riks);
+   SFREE(f);SFREE(b);
+-- 
+2.43.0
+

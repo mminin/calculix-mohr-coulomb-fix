@@ -1,0 +1,482 @@
+From 983ac090f4b95a2da891f9b5ed57ab0a30fb5552 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 3 Dec 2026 13:47:49 -0700
+Subject: [PATCH] Add explicit dynamic relaxation for nonlinear static steps
+
+*STATIC,RELAXATION solves each increment of a small-strain mechanical static
+step without factorizing: equations move under their unbalanced force with
+Gershgorin masses from the assembled stiffness (unit pseudo-time step) and
+local non-viscous damping (Cundall), re-evaluating the material from the
+increment-start state at every pseudo-step. Optional ALPHA (damping, 0.8),
+RATIO (largest unbalanced over mean internal equation force, 1e-5) and STEPS
+(pseudo-steps per increment, 200000). Without equilibrium the equation
+velocities are written to jobname.relax and a cutback is requested.
+Steps without RELAXATION are unchanged.
+
+Revised 2026-12-11 (issue 027): the cutback request after an attempt
+without equilibrium is re-applied just before checkconvergence, as Riks
+does, because the regular results call recomputes qa[2]. Before, such an
+increment could be accepted by the residual test, or the next iteration
+started another full attempt without a cutback.
+
+Revised 2026-12-14 (issue 027): bound relaxation masses by the native
+Mohr-Coulomb elastic unloading stiffness as well as the current tangent.
+Use scratch stiffness/load arrays, refresh at each increment attempt, and
+allow zero current plastic stiffness when the elastic bound is positive.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Makefile.inc |   1 +
+ src/e_c3d.f      |   8 +++
+ src/nonlingeo.c  | 111 ++++++++++++++++++++++++++++++++++++++-
+ src/relaxation.c |  12 +++++
+ src/relaxation.h | 131 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/statics.f    |  43 ++++++++++++++--
+ 6 files changed, 302 insertions(+), 4 deletions(-)
+ create mode 100644 src/relaxation.c
+ create mode 100644 src/relaxation.h
+
+diff --git a/src/Makefile.inc b/src/Makefile.inc
+index c5e15ad..91bfef2 100644
+--- a/src/Makefile.inc
++++ b/src/Makefile.inc
+@@ -1077,6 +1077,7 @@ erosion.c \
+ erodingcontact.c \
+ mccutoff.c \
+ riksstop.c \
++relaxation.c \
+ nonlingeo.c \
+ objectivemain_se.c \
+ packagingmain.c \
+diff --git a/src/e_c3d.f b/src/e_c3d.f
+index 5a48d3c..9daf0ec 100644
+--- a/src/e_c3d.f
++++ b/src/e_c3d.f
+@@ -795,6 +795,9 @@ c     mortar end
+ !     material data and local stiffness matrix
+ !     
+         istiff=1
++!     rhsi=-1: private relaxation stiffness-only assembly.
++!     Interpolate elastic E/nu without changing xstiff or state.
++        if((rhsi.eq.-1).and.(kode.eq.-53)) istiff=0
+         call materialdata_me(elcon,nelcon,rhcon,nrhcon,alcon,nalcon,
+      &       imat,amat,iorien,coords,orab,ntmat_,elas,rho,
+      &       nelem,ithermal,alzero,mattyp,t0l,t1l,
+@@ -802,6 +805,11 @@ c     mortar end
+      &       nplicon,plkcon,nplkcon,npmat_,
+      &       plconloc,mi(1),dtime,kk,
+      &       xstiff,ncmat_)
++        if((rhsi.eq.-1).and.(kode.eq.-53)) then
++          mattyp=1
++          elas(1)=elconloc(1)
++          elas(2)=elconloc(2)
++        endif
+ !     
+         if(mattyp.eq.1) then
+ c     write(*,*) 'elastic co', elas(1),elas(2)
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 1f8eb11..b5af019 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -20,6 +20,7 @@
+ #include <stdlib.h>
+ #include "CalculiX.h"
+ #include "riks.h"
++#include "relaxation.h"
+ #include "erosion.h"
+ #include "mortar.h"
+ #ifdef SPOOLES
+@@ -179,6 +180,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     *qb=NULL,*aloc=NULL,dtmin,*fric=NULL,*aubi=NULL,*auib=NULL;
+ 	 
+   Riks riks={0};
++  Relax relax={0};
+   ITG mc_ls=0,mc_ls_failed=0,mc_ls_try;
+   double mc_merit0=0.,mc_merit1=0.,mc_noise=0.,mc_alpha=1.;
+   Erosion erosion={0};
+@@ -980,6 +982,15 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       riks_error("ELEMENT DELETION currently supports GRAV body loads only");
+   }
+ 
++  relax_get_config(&relax.active,&relax.alpha,&relax.tol,&relax.maxsteps);
++  if(*nmethod!=1) relax.active=0;
++  if(relax.active){
++    if(riks.active) relax_error("RELAXATION and RIKS are incompatible");
++    if(*ithermal>1||*isolver!=0||*ntie!=0||erosion.enabled||*mortar>0||iperturb[1]!=0)
++      relax_error("this RELAXATION path requires a small-strain mechanical static step with SPOOLES and no contact or erosion");
++    relax_start(&relax,neq[0]);
++  }
++
+   if(!riks.active)
+   FORTRAN(checktime,(itpamp,namta,tinc,ttime,amta,tmin,inext,&itp,istep,tper));
+   dtheta=(*tinc)/(*tper);
+@@ -3012,7 +3023,103 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	if(*isolver==0){
+ #ifdef SPOOLES
+ 	  if(*ithermal<2){
+-            if(riks.active){
++            if(relax.active){
++              ITG relax_done=0;
++              relax.failed=0;
++              if(neq[0]!=relax.n) relax_error("the active equation topology changed");
++              if(relax.mass==NULL||relax.mass_increment!=iinc||relax.mass_attempt!=icutb){
++                double *relax_ad=NULL,*relax_au=NULL,*relax_fext=NULL,
++                  *relax_md=NULL,*relax_mu=NULL,*relax_fnext=NULL,*relax_cgr=NULL;
++                ITG relax_mass[2]={0,0},relax_stiffness=1,relax_buckling=0,
++                  relax_rhsi=-1,relax_nasym=0,relax_coriolis=0;
++                /* Rebuild for each attempt: prescribed temperature may change
++                   elastic stiffness, and a cutback changes the trial state. */
++                free(relax.mass);relax.mass=NULL;
++                NNEW(relax_ad,double,neq[1]);NNEW(relax_au,double,nzs[1]);
++                NNEW(relax_fext,double,neq[1]);NNEW(relax_md,double,neq[1]);
++                NNEW(relax_mu,double,nzs[1]);NNEW(relax_fnext,double,mt**nk);
++                NNEW(relax_cgr,double,4**ne);
++                if(cgr) memcpy(relax_cgr,cgr,(size_t)4**ne*sizeof(double));
++                mafillsmmain(co,nk,kon,ipkon,lakon,ne,nodeboun,ndirboun,xbounact,nboun,
++		     ipompc,nodempc,coefmpc,nmpc,nodeforc,ndirforc,xforcact,
++		     nforc,nelemload,sideload,xloadact,nload,xbodyact,ipobody,
++		     nbody,relax_cgr,relax_ad,relax_au,relax_fext,nactdof,icol,jq,irow,neq,nzl,
++		     nmethod,ikmpc,ilmpc,ikboun,ilboun,
++		     elcon,nelcon,rhcon,nrhcon,alcon,nalcon,alzero,
++		     ielmat,ielorien,norien,orab,ntmat_,
++		     t0,t1act,ithermal,prestr,iprestr,vold,iperturb,sti,
++		     nzs,stx,relax_md,relax_mu,iexpl,plicon,nplicon,plkcon,nplkcon,
++		     xstiff,npmat_,&dtime,matname,mi,
++		     ncmat_,relax_mass,&relax_stiffness,&relax_buckling,&relax_rhsi,&intscheme,
++		     physcon,shcon,nshcon,cocon,ncocon,ttime,&time,istep,&iinc,
++		     &relax_coriolis,ibody,xloadold,&reltime,veold,springarea,nstate_,
++		     xstateini,xstate,thicke,integerglob,doubleglob,
++		     tieset,istartset,iendset,ialset,ntie,&relax_nasym,pslavsurf,
++		     pmastsurf,mortar,clearini,ielprop,prop,&ne0,relax_fnext,&kscale,
++		     iponoel,inoel,network,ntrans,inotr,trab,smscale,
++		     &mscalmethod,set,nset,islavelinv,autloc,irowtloc,jqtloc,
++		     &mortartrafoflag);
++                if(*nmethod!=1) relax_error("elastic mass-bound assembly failed");
++                relax_masses(&relax,relax_ad,relax_au,jq,irow,nzs[0],0);
++                relax_enlarge_masses(&relax,ad,au,jq,irow,nzs[0],nasym);
++                relax.mass_increment=iinc;relax.mass_attempt=icutb;
++                SFREE(relax_ad);SFREE(relax_au);SFREE(relax_fext);
++                SFREE(relax_md);SFREE(relax_mu);SFREE(relax_fnext);SFREE(relax_cgr);
++              }
++              memset(relax.vel,0,(size_t)relax.n*sizeof(double));
++              for(relax.steps=0;;relax.steps++){
++                if(relax_ratio(&relax,b,f)<relax.tol){relax_done=1;break;}
++                if(relax.steps>=relax.maxsteps) break;
++                relax_velocity(&relax,b);
++                MNEW(v,double,mt**nk);
++                isiz=mt**nk;cpypardou(v,vold,&isiz,&num_cpus);
++                NNEW(stx,double,6*mi[0]**ne);MNEW(fn,double,mt**nk);
++                if(ne1d2d==1) NNEW(inum,ITG,*nk);
++	results(co,nk,kon,ipkon,lakon,ne,v,stn,inum,stx,
++		elcon,nelcon,rhcon,nrhcon,alcon,nalcon,alzero,ielmat,
++		ielorien,norien,orab,ntmat_,t0,t1act,ithermal,
++		prestr,iprestr,filab,eme,emn,een,iperturb,
++		f,fn,nactdof,&iout,qa,vold,b,nodeboun,
++		ndirboun,xbounact,nboun,ipompc,
++		nodempc,coefmpc,labmpc,nmpc,nmethod,cam,&neq[1],veold,accold,
++		&bet,&gam,&dtime,&time,ttime,plicon,nplicon,plkcon,nplkcon,
++		xstateini,xstiff,xstate,npmat_,epn,matname,mi,&ielas,
++		&icmd,ncmat_,nstate_,stiini,vini,ikboun,ilboun,ener,enern,
++		emeini,xstaten,eei,enerini,cocon,ncocon,set,nset,istartset,
++		iendset,ialset,nprint,prlab,prset,qfx,qfn,trab,inotr,ntrans,
++		fmpc,nelemload,nload,ikmpc,ilmpc,istep,&iinc,springarea,
++		&reltime,&ne0,thicke,shcon,nshcon,
++		sideload,xloadact,xloadold,&icfd,inomat,pslavsurf,pmastsurf,
++		mortar,islavact,cdn,islavnode,nslavnode,ntie,clearini,
++		islavsurf,ielprop,prop,energyini,energy,&kscale,iponoel,
++		inoel,nener,orname,network,ipobody,xbodyact,ibody,typeboun,
++		itiefac,tieset,smscale,&mscalmethod,nbody,t0g,t1g,
++		islavelinv,autloc,irowtloc,jqtloc,&nboun2,
++		ndirboun2,nodeboun2,xboun2,&nmpc2,ipompc2,nodempc2,coefmpc2,
++		labmpc2,ikboun2,ilboun2,ikmpc2,ilmpc2,&mortartrafoflag,
++		&intscheme,physcon);
++                if(ne1d2d==1) SFREE(inum);
++                isiz=mt**nk;cpypardou(vold,v,&isiz,&num_cpus);
++                SFREE(v);SFREE(stx);SFREE(fn);
++                if(qa[2]>0.) break;
++	calcresidual(nmethod,neq,b,fext,f,iexpl,nactdof,aux2,vold,vini,&dtime,
++		     accold,nk,adb,aub,jq,irow,nzl,alpha,fextini,fini,
++		     islavnode,nslavnode,mortar,ntie,f_cm,f_cs,mi,
++		     nzs,&nasym,&idamping,veold,adc,auc,cvini,cv,&alpham,
++		     &num_cpus);
++              }
++              relax.total+=relax.steps;
++              if(relax.steps>0||!relax_done)
++                printf(" relaxation: step %" ITGFORMAT " increment %" ITGFORMAT " %" ITGFORMAT
++                       " pseudo-steps, unbalanced ratio %e %s\n\n",*istep,iinc,relax.steps,relax.ratio,
++                       relax_done?"(equilibrium)":(qa[2]>0.?"(material cutback)":"(NO EQUILIBRIUM; velocities in .relax)"));
++              if(!relax_done&&qa[2]<=0.){
++                relax_mechanism(&relax,jobnamec,nactdofinv,mt,co,*istep,iinc);
++                qa[2]=0.25;
++                relax.failed=1;
++              }
++              memset(b,0,(size_t)neq[1]*sizeof(double));
++            }else if(riks.active){
+               ITG rhs=1;
+               double reference_norm=0.;
+               if(neq[0]!=riks.n) riks_error("the active equation topology changed");
+@@ -3707,6 +3814,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	  
+         if(mc_ls_failed&&(qa[2]<=0.||qa[2]>0.5)) qa[2]=0.5;
+         if(riks.active&&riks.failed) qa[2]=0.25;
++        if(relax.active&&relax.failed) qa[2]=0.25;
+ 
+ 	FORTRAN(writecvg,(istep,&iinc,&icutb,&iit,ne,&ne0,ram,qam,cam,uam,
+ 			  ithermal));
+@@ -4644,6 +4752,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   if((*nmethod==4)&&(*ithermal!=2)&&(*iexpl<=1)&&(icfd==0)){ SFREE(adblump);}
+   // MPADD end
+   
++  relax_free(&relax);
+   (*ttime)+=riks.active?time:(*tper);
+   
+   return;
+diff --git a/src/relaxation.c b/src/relaxation.c
+new file mode 100644
+index 0000000..740115a
+--- /dev/null
++++ b/src/relaxation.c
+@@ -0,0 +1,12 @@
++/* Per-step *STATIC,RELAXATION settings, GPL-2.0-or-later.
++   Set while reading the input on the main thread, read by nonlingeo. */
++#include <stdio.h>
++#include "CalculiX.h"
++static ITG relax_active=0,relax_steps=200000;
++static double relax_alpha=0.8,relax_ratio=1.e-5;
++void FORTRAN(relaxconfig,(ITG *active,double *alpha,double *ratio,ITG *steps)){
++  relax_active=*active;relax_alpha=*alpha;relax_ratio=*ratio;relax_steps=*steps;
++}
++void relax_get_config(ITG *active,double *alpha,double *ratio,ITG *steps){
++  *active=relax_active;*alpha=relax_alpha;*ratio=relax_ratio;*steps=relax_steps;
++}
+diff --git a/src/relaxation.h b/src/relaxation.h
+new file mode 100644
+index 0000000..32229aa
+--- /dev/null
++++ b/src/relaxation.h
+@@ -0,0 +1,131 @@
++/* Explicit dynamic relaxation for nonlinear static steps (*STATIC,RELAXATION), GPL-2.0-or-later.
++
++   Each increment is solved without a factorization: starting from the converged state of the previous
++   increment, nodes move under their unbalanced force with stiffness-proportional fictitious masses
++   (unit pseudo time step) and local non-viscous damping, F_d = -alpha |F| sign(v) (Cundall). Masses bound
++   both the current tangent and the Mohr-Coulomb elastic unloading stiffness; a plastic tangent alone
++   can be too small when an element unloads, especially after restarting a split step (issue 027). The material
++   is evaluated from the increment-start state at every pseudo-step, so a converged increment satisfies
++   the same discrete equations as a converged Newton increment. Equilibrium: largest unbalanced equation
++   force over the mean absolute internal equation force below RATIO. If STEPS pseudo-steps do not reach
++   it, the equation velocities (the mechanism) are written to jobname.relax and a cutback is requested. The
++   request is re-applied just before checkconvergence (relax.failed), because the regular results call after the
++   solve recomputes qa[2]: an increment without equilibrium is never accepted, and failed attempts end in
++   CalculiX's cutback limits (issue 027). */
++#ifndef CCX_RELAXATION_H
++#define CCX_RELAXATION_H
++
++typedef struct {
++  ITG active,n,maxsteps,steps,total,increments,failed,mass_increment,mass_attempt;
++  double alpha,tol,ratio,*mass,*vel;
++} Relax;
++
++void relax_get_config(ITG *active,double *alpha,double *ratio,ITG *steps);
++
++static void relax_error(const char *message){
++  fprintf(stderr,"\n *ERROR in STATIC,RELAXATION: %s\n",message);
++  exit(201);
++}
++
++static void relax_start(Relax *r,ITG n){
++  if(n<=0) relax_error("no free mechanical degree of freedom");
++  r->n=n;
++  r->vel=calloc((size_t)n,sizeof(double));
++  if(r->vel==NULL) relax_error("cannot allocate the velocity vector");
++  printf(" Explicit dynamic relaxation: damping %g, equilibrium ratio %g, at most %" ITGFORMAT
++         " pseudo-steps per increment\n\n",r->alpha,r->tol,r->maxsteps);
++}
++
++static void relax_free(Relax *r){
++  free(r->mass);free(r->vel);r->mass=NULL;r->vel=NULL;r->active=0;
++}
++
++/* Gershgorin masses from the assembled stiffness: rows i of K have |K_ii| + sum_j |K_ij| <= s_i. Local
++   damping can add alpha |F| along F, so the stable unit-step mass is 1.1 (1+alpha)/4 s_i. au holds the
++   off-diagonal terms column by column (rows irow, column pointers jq, both 1-based); with nasym the
++   transposed terms follow at au[nzs]. */
++static double *relax_mass_rows(const Relax *r,const double *ad,const double *au,const ITG *jq,
++                               const ITG *irow,ITG nzs,ITG nasym){
++  ITG i,j,k;
++  double *rows=calloc((size_t)r->n,sizeof(double));
++  if(rows==NULL) relax_error("cannot allocate the nodal masses");
++  for(i=0;i<r->n;i++) rows[i]=fabs(ad[i]);
++  for(j=0;j<r->n;j++)
++    for(k=jq[j]-1;k<jq[j+1]-1;k++){
++      i=irow[k]-1;
++      if(i<0||i>=r->n) continue;
++      rows[i]+=fabs(au[k]);
++      rows[j]+=fabs(nasym?au[nzs+k]:au[k]);
++    }
++  for(i=0;i<r->n;i++){
++    rows[i]*=1.1*(1.+r->alpha)/4.;
++    if(!isfinite(rows[i])) relax_error("nonfinite stiffness cannot be relaxed");
++  }
++  return rows;
++}
++
++static void relax_masses(Relax *r,const double *ad,const double *au,const ITG *jq,const ITG *irow,
++                         ITG nzs,ITG nasym){
++  ITG i;
++  r->mass=relax_mass_rows(r,ad,au,jq,irow,nzs,nasym);
++  for(i=0;i<r->n;i++)
++    if(!(r->mass[i]>0.)) relax_error("an equation without positive stiffness cannot be relaxed");
++}
++
++/* Start with the positive elastic unloading bound, then include the actual
++   tangent. Perfect plasticity may give zero current rows; those are valid here. */
++static void relax_enlarge_masses(Relax *r,const double *ad,const double *au,const ITG *jq,
++                                  const ITG *irow,ITG nzs,ITG nasym){
++  ITG i;
++  double *rows=relax_mass_rows(r,ad,au,jq,irow,nzs,nasym);
++  for(i=0;i<r->n;i++) if(rows[i]>r->mass[i]) r->mass[i]=rows[i];
++  free(rows);
++}
++
++static double relax_ratio(Relax *r,const double *residual,const double *f){
++  ITG i;
++  double big=0.,mean=0.;
++  for(i=0;i<r->n;i++){
++    if(fabs(residual[i])>big) big=fabs(residual[i]);
++    mean+=fabs(f[i]);
++  }
++  mean/=r->n;
++  r->ratio=mean>0.?big/mean:big;
++  return r->ratio;
++}
++
++/* residual -> displacement change of this pseudo-step (in place) */
++static void relax_velocity(Relax *r,double *b){
++  ITG i;
++  for(i=0;i<r->n;i++){
++    double F=b[i],damp=r->vel[i]>0.?-r->alpha*fabs(F):(r->vel[i]<0.?r->alpha*fabs(F):0.);
++    r->vel[i]+=(F+damp)/r->mass[i];
++    b[i]=r->vel[i];
++  }
++}
++
++static void relax_mechanism(Relax *r,const char *job,const ITG *inverse,ITG mt,const double *co,
++                            ITG step,ITG inc){
++  char name[160];
++  ITG i,id,node,dof;
++  double big=0.;
++  FILE *f;
++  memcpy(name,job,132);name[132]='\0';
++  for(i=0;i<132&&name[i]!=' '&&name[i]!='\0';i++);
++  name[i]='\0';strcat(name,".relax");
++  f=fopen(name,"a");
++  if(f==NULL) return;
++  for(i=0;i<r->n;i++) if(fabs(r->vel[i])>big) big=fabs(r->vel[i]);
++  fprintf(f,"# step %" ITGFORMAT " increment %" ITGFORMAT ": no equilibrium after %" ITGFORMAT
++          " pseudo-steps, ratio %.6e; equation velocities above 1e-3 of the largest %.6e\n"
++          "# node, dof, x, y, z, velocity\n",step,inc,r->steps,r->ratio,big);
++  for(i=0;i<r->n;i++){
++    if(fabs(r->vel[i])<1.e-3*big) continue;
++    id=inverse[i];node=id/mt;dof=id%mt;
++    fprintf(f,"%" ITGFORMAT ", %" ITGFORMAT ", %.9e, %.9e, %.9e, %.9e\n",node+1,dof,co[3*node],
++            co[3*node+1],co[3*node+2],r->vel[i]);
++  }
++  fclose(f);
++}
++
++#endif
+diff --git a/src/statics.f b/src/statics.f
+index eb588f4..03d95ab 100644
+--- a/src/statics.f
++++ b/src/statics.f
+@@ -37,7 +37,7 @@
+ !
+       implicit none
+ !
+-      logical timereset,riks
++      logical timereset,riks,relaxation,relaxparam
+ !
+       character*1 inpc(*)
+       character*20 labmpc(*),solver
+@@ -48,10 +48,10 @@
+      &  iline,ipol,inl,ipoinp(2,*),inp(3,*),ithermal(*),ics(*),iexpl,
+      &  istartset(*),iendset(*),ialset(*),ipompc(*),nodempc(3,*),
+      &  nmpc,nmpc_,ikmpc(*),ilmpc(*),mpcfree,nset,mcs,ipoinpc(0:*),
+-     &  nef,iaxial,nelcon(2,*),nmat,ier,stopnode,stopdof
++     &  nef,iaxial,nelcon(2,*),nmat,ier,stopnode,stopdof,relaxsteps
+ !
+       real*8 tinc,tper,tmin,tmax,cs(17,*),coefmpc(*),ttime,tincf,
+-     &  stopvalue
++     &  stopvalue,relaxalpha,relaxratio
+ !
+       idrct=0
+       tmin=0.d0
+@@ -59,6 +59,12 @@
+       timereset=.false.
+       riks=.false.
+       call riksstopconfig(0,0,0.d0)
++      relaxation=.false.
++      relaxparam=.false.
++      relaxalpha=0.8d0
++      relaxratio=1.d-5
++      relaxsteps=200000
++      call relaxconfig(0,relaxalpha,relaxratio,relaxsteps)
+ !
+       if(istep.lt.1) then
+          write(*,*) '*ERROR reading *STATIC: *STATIC can only be used'
+@@ -100,6 +106,20 @@
+             idrct=1
+          elseif(textpart(i).eq.'RIKS') then
+             riks=.true.
++         elseif(textpart(i).eq.'RELAXATION') then
++            relaxation=.true.
++         elseif(textpart(i)(1:6).eq.'ALPHA=') then
++            read(textpart(i)(7:26),'(f20.0)',iostat=istat) relaxalpha
++            if(istat.gt.0) goto 920
++            relaxparam=.true.
++         elseif(textpart(i)(1:6).eq.'RATIO=') then
++            read(textpart(i)(7:26),'(f20.0)',iostat=istat) relaxratio
++            if(istat.gt.0) goto 920
++            relaxparam=.true.
++         elseif(textpart(i)(1:6).eq.'STEPS=') then
++            read(textpart(i)(7:26),'(i20)',iostat=istat) relaxsteps
++            if(istat.gt.0) goto 920
++            relaxparam=.true.
+          elseif(textpart(i)(1:9).eq.'TIMERESET') then
+             timereset=.true.
+          elseif(textpart(i)(1:17).eq.'TOTALTIMEATSTART=') then
+@@ -113,6 +133,19 @@
+      &"*STATIC%")
+          endif
+       enddo
++!
++      if(relaxparam.and..not.relaxation) goto 920
++      if(relaxation) then
++        if(riks) then
++          write(*,*) '*ERROR: RELAXATION and RIKS are incompatible'
++          ier=1
++          return
++        endif
++        if((relaxalpha.lt.0.d0).or.(relaxalpha.ge.1.d0).or.
++     &     (relaxratio.le.0.d0).or.(relaxsteps.le.0)) goto 920
++        iperturb(1)=max(2,iperturb(1))
++        call relaxconfig(1,relaxalpha,relaxratio,relaxsteps)
++      endif
+ !
+       if(riks) then
+         if(idrct.eq.1) then
+@@ -296,6 +329,10 @@ c            tmin=1.d-5
+      &     ipoinp,inp,ipoinpc)
+ !
+       return
++ 920  write(*,*) '*ERROR: RELAXATION parameters: ALPHA in [0,1),',
++     &  ' RATIO > 0 and STEPS > 0, only with RELAXATION'
++      ier=1
++      return
+  910  write(*,*) '*ERROR: RIKS displacement stop requires',
+      &  ' a node, DOF 1-3 and displacement value'
+       ier=1
+-- 
+2.43.0
+

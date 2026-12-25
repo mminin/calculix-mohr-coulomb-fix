@@ -1,0 +1,231 @@
+From b0e63190b0b9d3e18b353ad3f589d5572455db3d Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Wed, 23 Dec 2026 19:19:04 -0700
+Subject: [PATCH] Damp static relaxation adaptively
+
+*STATIC,RELAXATION used Cundall's local damping only. With a
+non-associated Mohr-Coulomb tangent the stiffness is nonsymmetric, and
+the mass-scaled stiffness M^-1 K can have complex eigenvalues. The
+pseudo-dynamics then has flutter modes. Local damping has a fixed damping
+ratio of about 0.3 and cannot damp modes whose eigenvalue argument is
+much above 40 degrees. On the psi = 0 circular opening (issue 023) such
+modes reach 57 degrees: local damping never settled increment 19, while
+Newton did in two iterations.
+
+The default is now adaptive viscous damping (Underwood's dynamic
+relaxation). Every pseudo-step estimates w^2 = |dF|_{M^-1} / |du|_M from
+the last change of unbalanced force dF and displacement du, and
+integrates with central differences and damping c = 2w (capped at 1.9).
+The estimate follows whichever mode dominates, so a growing flutter mode
+raises c until it is damped: c = 2|lambda|^(1/2) damps lambda = a + ib
+when 2a > |b|, that is for arguments below 63 degrees. Masses are
+1.1/4 of the Gershgorin row sums, without the (1 + alpha) factor that
+only local damping needs.
+
+DAMPING=LOCAL, or giving ALPHA, keeps the old local damping.
+DAMPING=ADAPTIVE with ALPHA is an input error. The equilibrium
+criterion RATIO is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/relaxation.c |  4 ++++
+ src/relaxation.h | 55 ++++++++++++++++++++++++++++++++++++++----------
+ src/statics.f    | 27 ++++++++++++++++++++++--
+ 3 files changed, 73 insertions(+), 13 deletions(-)
+
+diff --git a/src/relaxation.c b/src/relaxation.c
+index 740115a..a863f33 100644
+--- a/src/relaxation.c
++++ b/src/relaxation.c
+@@ -10,3 +10,7 @@ void FORTRAN(relaxconfig,(ITG *active,double *alpha,double *ratio,ITG *steps)){
+ void relax_get_config(ITG *active,double *alpha,double *ratio,ITG *steps){
+   *active=relax_active;*alpha=relax_alpha;*ratio=relax_ratio;*steps=relax_steps;
+ }
++/* Damping: 1 adaptive viscous (default), 0 local non-viscous with ALPHA. */
++static ITG relax_damping=1;
++void FORTRAN(relaxdampingconfig,(ITG *damping)){relax_damping=*damping;}
++void relax_get_damping(ITG *damping){*damping=relax_damping;}
+diff --git a/src/relaxation.h b/src/relaxation.h
+index 32229aa..8a1624c 100644
+--- a/src/relaxation.h
++++ b/src/relaxation.h
+@@ -2,7 +2,15 @@
+ 
+    Each increment is solved without a factorization: starting from the converged state of the previous
+    increment, nodes move under their unbalanced force with stiffness-proportional fictitious masses
+-   (unit pseudo time step) and local non-viscous damping, F_d = -alpha |F| sign(v) (Cundall). Masses bound
++   (unit pseudo time step) and damping. The default damping is adaptive viscous (Underwood's dynamic
++   relaxation): c = 2 w with w^2 = |dF|_{M^-1}/|du|_M estimated every pseudo-step from the last change
++   of unbalanced force dF and displacement du. DAMPING=LOCAL (or ALPHA=) selects Cundall's local
++   non-viscous damping F_d = -alpha |F| sign(v). Local damping has a fixed damping ratio of about 0.3;
++   a non-associated tangent is nonsymmetric and M^-1 K can have complex eigenvalues (flutter), whose
++   modes grow under that ratio when their argument exceeds about 40 degrees (issue 023: the psi = 0
++   opening, arguments to 57 degrees, never settles with local damping). The adaptive estimate is
++   dominated by whichever mode grows, and c = 2|lambda|^(1/2) damps a mode lambda = a + ib when
++   2 a > |b|, i.e. arguments below 63 degrees. Masses bound
+    both the current tangent and the Mohr-Coulomb elastic unloading stiffness; a plastic tangent alone
+    can be too small when an element unloads, especially after restarting a split step (issue 027). The material
+    is evaluated from the increment-start state at every pseudo-step, so a converged increment satisfies
+@@ -16,11 +24,12 @@
+ #define CCX_RELAXATION_H
+ 
+ typedef struct {
+-  ITG active,n,maxsteps,steps,total,increments,failed,mass_increment,mass_attempt;
+-  double alpha,tol,ratio,*mass,*vel;
++  ITG active,n,maxsteps,steps,total,increments,failed,mass_increment,mass_attempt,damping;
++  double alpha,tol,ratio,*mass,*vel,*fprev;
+ } Relax;
+ 
+ void relax_get_config(ITG *active,double *alpha,double *ratio,ITG *steps);
++void relax_get_damping(ITG *damping);
+ 
+ static void relax_error(const char *message){
+   fprintf(stderr,"\n *ERROR in STATIC,RELAXATION: %s\n",message);
+@@ -30,18 +39,25 @@ static void relax_error(const char *message){
+ static void relax_start(Relax *r,ITG n){
+   if(n<=0) relax_error("no free mechanical degree of freedom");
+   r->n=n;
++  relax_get_damping(&r->damping);
+   r->vel=calloc((size_t)n,sizeof(double));
+-  if(r->vel==NULL) relax_error("cannot allocate the velocity vector");
+-  printf(" Explicit dynamic relaxation: damping %g, equilibrium ratio %g, at most %" ITGFORMAT
+-         " pseudo-steps per increment\n\n",r->alpha,r->tol,r->maxsteps);
++  r->fprev=calloc((size_t)n,sizeof(double));
++  if(r->vel==NULL||r->fprev==NULL) relax_error("cannot allocate the velocity vector");
++  if(r->damping)
++    printf(" Explicit dynamic relaxation: adaptive viscous damping, equilibrium ratio %g, at most %" ITGFORMAT
++           " pseudo-steps per increment\n\n",r->tol,r->maxsteps);
++  else
++    printf(" Explicit dynamic relaxation: local damping %g, equilibrium ratio %g, at most %" ITGFORMAT
++           " pseudo-steps per increment\n\n",r->alpha,r->tol,r->maxsteps);
+ }
+ 
+ static void relax_free(Relax *r){
+-  free(r->mass);free(r->vel);r->mass=NULL;r->vel=NULL;r->active=0;
++  free(r->mass);free(r->vel);free(r->fprev);r->mass=NULL;r->vel=NULL;r->fprev=NULL;r->active=0;
+ }
+ 
+-/* Gershgorin masses from the assembled stiffness: rows i of K have |K_ii| + sum_j |K_ij| <= s_i. Local
+-   damping can add alpha |F| along F, so the stable unit-step mass is 1.1 (1+alpha)/4 s_i. au holds the
++/* Gershgorin masses from the assembled stiffness: rows i of K have |K_ii| + sum_j |K_ij| <= s_i, so
++   |lambda(M^-1 K)| <= 4/1.1 with the unit-step mass 1.1 s_i/4 (central differences: lambda < 4). Local
++   damping can add alpha |F| along F, so with it the mass is 1.1 (1+alpha)/4 s_i. au holds the
+    off-diagonal terms column by column (rows irow, column pointers jq, both 1-based); with nasym the
+    transposed terms follow at au[nzs]. */
+ static double *relax_mass_rows(const Relax *r,const double *ad,const double *au,const ITG *jq,
+@@ -58,7 +74,7 @@ static double *relax_mass_rows(const Relax *r,const double *ad,const double *au,
+       rows[j]+=fabs(nasym?au[nzs+k]:au[k]);
+     }
+   for(i=0;i<r->n;i++){
+-    rows[i]*=1.1*(1.+r->alpha)/4.;
++    rows[i]*=1.1*(r->damping?1.:1.+r->alpha)/4.;
+     if(!isfinite(rows[i])) relax_error("nonfinite stiffness cannot be relaxed");
+   }
+   return rows;
+@@ -94,9 +110,26 @@ static double relax_ratio(Relax *r,const double *residual,const double *f){
+   return r->ratio;
+ }
+ 
+-/* residual -> displacement change of this pseudo-step (in place) */
++/* residual -> displacement change of this pseudo-step (in place). Adaptive: vel is the displacement
++   change that moved the unbalanced force from fprev to b; the first pseudo-step of an attempt starts
++   from vel = 0 and is undamped. Central differences with damping c:
++   v+ = ((2-c) v + 2 M^-1 F)/(2+c), c = 2 w capped at 1.9. */
+ static void relax_velocity(Relax *r,double *b){
+   ITG i;
++  if(r->damping){
++    double df2=0.,du2=0.,c=0.;
++    for(i=0;i<r->n;i++){
++      double d=b[i]-r->fprev[i];
++      df2+=d*d/r->mass[i];du2+=r->mass[i]*r->vel[i]*r->vel[i];
++    }
++    if(du2>0.&&df2>0.){c=2.*sqrt(sqrt(df2/du2));if(!(c<1.9)) c=1.9;}
++    for(i=0;i<r->n;i++){
++      r->fprev[i]=b[i];
++      r->vel[i]=((2.-c)*r->vel[i]+2.*b[i]/r->mass[i])/(2.+c);
++      b[i]=r->vel[i];
++    }
++    return;
++  }
+   for(i=0;i<r->n;i++){
+     double F=b[i],damp=r->vel[i]>0.?-r->alpha*fabs(F):(r->vel[i]<0.?r->alpha*fabs(F):0.);
+     r->vel[i]+=(F+damp)/r->mass[i];
+diff --git a/src/statics.f b/src/statics.f
+index fd086cf..472b042 100644
+--- a/src/statics.f
++++ b/src/statics.f
+@@ -37,7 +37,7 @@
+ !
+       implicit none
+ !
+-      logical timereset,riks,relaxation,relaxparam
++      logical timereset,riks,relaxation,relaxparam,relaxalphaset
+       logical stabdefault
+ !
+       character*1 inpc(*)
+@@ -50,6 +50,7 @@
+      &  istartset(*),iendset(*),ialset(*),ipompc(*),nodempc(3,*),
+      &  nmpc,nmpc_,ikmpc(*),ilmpc(*),mpcfree,nset,mcs,ipoinpc(0:*),
+      &  nef,iaxial,nelcon(2,*),nmat,ier,stopnode,stopdof,relaxsteps,
++     &  relaxdamping,
+      &  stabon,stabcont,ios
+ !
+       real*8 tinc,tper,tmin,tmax,cs(17,*),coefmpc(*),ttime,tincf,
+@@ -79,7 +80,10 @@
+       relaxalpha=0.8d0
+       relaxratio=1.d-5
+       relaxsteps=200000
++      relaxdamping=-1
++      relaxalphaset=.false.
+       call relaxconfig(0,relaxalpha,relaxratio,relaxsteps)
++      call relaxdampingconfig(1)
+ !
+       if(istep.lt.1) then
+          write(*,*) '*ERROR reading *STATIC: *STATIC can only be used'
+@@ -149,6 +153,16 @@
+             read(textpart(i)(7:26),'(f20.0)',iostat=istat) relaxalpha
+             if(istat.gt.0) goto 920
+             relaxparam=.true.
++            relaxalphaset=.true.
++         elseif(textpart(i)(1:8).eq.'DAMPING=') then
++            if(textpart(i)(9:13).eq.'LOCAL') then
++               relaxdamping=0
++            elseif(textpart(i)(9:16).eq.'ADAPTIVE') then
++               relaxdamping=1
++            else
++               goto 920
++            endif
++            relaxparam=.true.
+          elseif(textpart(i)(1:6).eq.'RATIO=') then
+             read(textpart(i)(7:26),'(f20.0)',iostat=istat) relaxratio
+             if(istat.gt.0) goto 920
+@@ -186,8 +200,16 @@
+         endif
+         if((relaxalpha.lt.0.d0).or.(relaxalpha.ge.1.d0).or.
+      &     (relaxratio.le.0.d0).or.(relaxsteps.le.0)) goto 920
++!       ALPHA is the local damping coefficient: it selects local
++!       damping unless DAMPING=ADAPTIVE is given, which rejects it.
++        if(relaxdamping.eq.-1) then
++          relaxdamping=1
++          if(relaxalphaset) relaxdamping=0
++        endif
++        if(relaxalphaset.and.(relaxdamping.eq.1)) goto 920
+         iperturb(1)=max(2,iperturb(1))
+         call relaxconfig(1,relaxalpha,relaxratio,relaxsteps)
++        call relaxdampingconfig(relaxdamping)
+       endif
+ !
+       if((stabon.eq.0).and.((stabfac.ne.0.d0).or.
+@@ -398,7 +420,8 @@ c            tmin=1.d-5
+ !
+       return
+  920  write(*,*) '*ERROR: RELAXATION parameters: ALPHA in [0,1),',
+-     &  ' RATIO > 0 and STEPS > 0, only with RELAXATION'
++     &  ' RATIO > 0, STEPS > 0, DAMPING=LOCAL or ADAPTIVE',
++     &  ' (ALPHA not with ADAPTIVE), only with RELAXATION'
+       ier=1
+       return
+  930  write(*,*) '*ERROR reading *STATIC: invalid STABILIZE, FACTOR,'
+-- 
+2.43.0
+

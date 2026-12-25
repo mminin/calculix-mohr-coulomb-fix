@@ -1,0 +1,1108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 3 Dec 2026 12:00:00 -0700
+Subject: [PATCH] Add Abaqus's Mohr-Coulomb flow potential (*MOHR COULOMB,
+ ECCENTRICITY / DEVIATORIC ECCENTRICITY)
+
+With ECCENTRICITY=eps and/or DEVIATORIC ECCENTRICITY=e on the *MOHR COULOMB
+card (Abaqus syntax and defaults: eps 0.1, e = (3 - sin phi)/(3 + sin phi),
+1/2 < e <= 1), the material keeps the sharp Mohr-Coulomb yield surface but
+flows by Abaqus's smooth potential (Abaqus Theory Guide 4.4.5):
+  G = sqrt((eps c0 tan psi)^2 + (R_mw(Theta, e) q)^2) - p tan psi,
+R_mw the Menetrey-Willam elliptic function scaled by R_mc(pi/3, phi), c0 the
+cohesion at zero plastic strain. With the cut-off cap (CCX_MC_TCUT_RATIO /
+CCX_MC_TCUT) the cap flows by Abaqus's Rankine potential
+  G_t = sqrt((0.1 st0)^2 + (R_t(Theta, 0.6) q)^2) - p.
+The potentials are convex and isotropic, so returns keep the principal order:
+the yield functions are linear in the ordered principal stresses and no
+corner or apex active sets are needed. Newton on stresses and multipliers for
+{MC}, {cap}, {MC, cap}, with a bracketed multiplier-root fallback where the
+full step overshoots near an edge; consistent non-symmetric tangent, and the
+unsymmetric solver is used for these materials (deviatoric flow is always
+non-associated). Cohesion tables use the cut-off law's cohesion search, also
+without the cap. PEEQ keeps CalculiX's tensor-norm convention (Abaqus uses
+plastic work / c). Rejected: HYPERBOLIC together with the eccentricities.
+
+The eccentricities are stored in elcon(6) (eps; 0 = off) and elcon(7)
+(e; 0 = default), ncmat_ >= 7. Without the parameters results are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/allocation.f b/src/allocation.f
+--- a/src/allocation.f
++++ b/src/allocation.f
+@@ -1749,7 +1749,7 @@
+         enddo
+       elseif(textpart(1)(1:12).eq.'*MOHRCOULOMB') then
+         ntmatl=0
+-        ncmat_=max(5,ncmat_)
++        ncmat_=max(7,ncmat_)
+         do
+           call getnewline(inpc,textpart,istat,n,key,iline,ipol,
+      &         inl,ipoinp,inp,ipoinpc)
+diff --git a/src/materialdata_me.f b/src/materialdata_me.f
+--- a/src/materialdata_me.f
++++ b/src/materialdata_me.f
+@@ -188,11 +188,13 @@
+           elseif(nelconst.eq.-52) then
+             nelconst=5
+           elseif(nelconst.eq.-53) then
+-!           E, nu, k, m and the HYPERBOLIC flag (patch 0023); data
+-!           written with four constants (older restart files) read
+-!           the flag as 0
+-            nelconst=min(5,ncmat_)
++!           E, nu, k, m, the HYPERBOLIC flag (patch 0023) and the
++!           flow-potential eccentricities (patch 0025); data written
++!           with fewer constants (older restart files) read them as 0
++            nelconst=min(7,ncmat_)
+             elconloc(5)=0.d0
++            elconloc(6)=0.d0
++            elconloc(7)=0.d0
+           elseif(nelconst.eq.-54) then
+             nelconst=12
+           elseif(nelconst.le.-100) then
+diff --git a/src/mohrcoulomb.f b/src/mohrcoulomb.f
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -71,9 +71,9 @@
+ !     LLT tension cut-off + cohesion softening (issues 017/021,
+ !     ported onto release 0001-0007 in issue 027)
+ !
+-      integer llt_tcon,llt_lsoft,llt_icons,iok,ihyp
++      integer llt_tcon,llt_lsoft,llt_icons,iok,ihyp,imw,imode
+       real*8 llt_tcut,llt_trat,stcur,dep3(3,3),llt_c0,llt_dc0,
+-     &     llt_cfac,llt_dep,fhyp
++     &     llt_cfac,llt_dep,fhyp,pmw(5),mwsp,mwdc
+ !     
+       skew=0.d0
+ !
+@@ -202,6 +202,43 @@
+             llt_cfac=llt_tcut/llt_c0
+           endif
+           stcur=llt_cfac*fiso
++        endif
++      endif
++!
++!     issue 024: Abaqus's Mohr-Coulomb flow potential (*MOHR COULOMB,
++!     ECCENTRICITY / DEVIATORIC ECCENTRICITY), elconloc(6) = eps > 0;
++!     with or without the cut-off cap; also routes cohesion tables
++!     without the cut-off through the cut-off law's cohesion search
++!
++      imw=0
++      if(elconloc(6).gt.0.d0) imw=1
++      if(imw.eq.1) then
++        if(llt_tcon.eq.0) then
++          do i=2,niso
++            if(yiso(i).ne.yiso(1)) llt_lsoft=1
++          enddo
++          llt_cfac=0.d0
++        endif
++        mwsp=(xk-1.d0)/(xk+1.d0)
++        pmw(1)=elconloc(6)
++        pmw(2)=elconloc(7)
++        if(pmw(2).le.0.d0) pmw(2)=(3.d0-mwsp)/(3.d0+mwsp)
++        call llt_ctab(xiso,yiso,niso,0.d0,pmw(3),mwdc)
++        pmw(4)=0.d0
++        pmw(5)=0.d0
++        if(llt_tcon.eq.2) then
++          pmw(4)=llt_trat*pmw(3)
++          pmw(5)=1.d0
++        elseif(llt_tcon.eq.1) then
++          pmw(4)=llt_tcut
++          pmw(5)=1.d0
++        endif
++        if((pmw(3).le.0.d0).or.((pmw(5).eq.1.d0).and.
++     &       (pmw(4).le.0.d0))) then
++          write(*,*) '*ERROR in *MOHR COULOMB, ECCENTRICITY: the',
++     &         ' initial cohesion and tensile strength must be',
++     &         ' positive'
++          call exit(201)
+         endif
+       endif
+ !
+@@ -269,10 +306,14 @@
+ !     The full M-C apex cone also uses the cutoff law's tensor-norm
+ !     history and consistent cohesion root. iok=0 requests cutback.
+ !
+-      if(llt_tcon.ne.0) then
++      if((llt_tcon.ne.0).or.(imw.eq.1)) then
++        imode=ihyp+2*imw
+         if(llt_lsoft.eq.0) then
+           if(ihyp.eq.1) then
+             call llt_mchyp(sb,xk,xm,yiso(1),stcur,um2,al,sc,dep3,
++     &           iok)
++          elseif(imw.eq.1) then
++            call llt_mcmw(sb,xk,xm,yiso(1),stcur,pmw,um2,al,sc,dep3,
+      &           iok)
+           else
+             call llt_mctcut(sb,xk,xm,yiso(1),stcur,um2,al,sc,dep3,
+@@ -280,7 +321,7 @@
+           endif
+         else
+           call llt_mcsoft(sb,xk,xm,xiso,yiso,niso,epini,llt_cfac,
+-     &         um2,al,ee,un,llt_icons,sc,dep3,iok,ihyp)
++     &         um2,al,ee,un,llt_icons,sc,dep3,iok,imode,pmw)
+         endif
+         if(iok.eq.0) then
+           call mccutofffailure(iel,iint)
+@@ -1333,7 +1374,7 @@
+       end
+ !
+       subroutine llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,
+-     &     al,ee,un,c,sc,dep3,g,dp,iok,ihyp)
++     &     al,ee,un,c,sc,dep3,g,dp,iok,ihyp,pmw)
+ !
+ !     g(c) = c - c_table(epini + dp(c)), dp(c) from the perfectly
+ !     plastic return with cohesion c and st = cfac*c; dp = 0 when
+@@ -1343,11 +1384,14 @@
+       implicit none
+       integer niso,iok,i,j,ihyp
+       real*8 sb(3),xk,xm,xiso(*),yiso(*),epini,cfac,um2,al,ee,un,
+-     &     c,sc(3),dep3(3,3),g,dp,deps(3),ct,dct,fh
++     &     c,sc(3),dep3(3,3),g,dp,deps(3),ct,dct,fh,pmw(5)
++!     ihyp: 0 cut-off law, 1 hyperbolic envelope (issue 022),
++!     2 Abaqus flow potential (issue 024; cap only if pmw(5) = 1)
+       fh=1.d0
+       if(ihyp.eq.1) call llt_hypyield(sb,xk,c,cfac*c,fh)
+-      if(((ihyp.eq.0).and.(xk*sb(1)-sb(3)-2.d0*c*dsqrt(xk).le.0.d0)
+-     &     .and.(sb(1)-cfac*c.le.0.d0)).or.
++      if(((ihyp.ne.1).and.(xk*sb(1)-sb(3)-2.d0*c*dsqrt(xk).le.0.d0)
++     &     .and.((sb(1)-cfac*c.le.0.d0).or.
++     &     ((ihyp.eq.2).and.(pmw(5).eq.0.d0)))).or.
+      &     ((ihyp.eq.1).and.(fh.le.0.d0))) then
+         do i=1,3
+           sc(i)=sb(i)
+@@ -1364,6 +1408,8 @@
+       endif
+       if(ihyp.eq.1) then
+         call llt_mchyp(sb,xk,xm,c,cfac*c,um2,al,sc,dep3,iok)
++      elseif(ihyp.eq.2) then
++        call llt_mcmw(sb,xk,xm,c,cfac*c,pmw,um2,al,sc,dep3,iok)
+       else
+         call llt_mctcut(sb,xk,xm,c,cfac*c,um2,al,sc,dep3,iok)
+       endif
+@@ -1375,7 +1421,7 @@
+       end
+ !
+       subroutine llt_mcsoft(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,
+-     &     al,ee,un,icons,sc,dep3,iok,ihyp)
++     &     al,ee,un,icons,sc,dep3,iok,ihyp,pmw)
+ !
+ !     Mohr-Coulomb + tension cut-off with cohesion c(p) from the
+ !     table and st = cfac*c: root of g(c*) = c* - c(p_n+dp(c*))
+@@ -1389,7 +1435,7 @@
+       real*8 sb(3),xk,xm,xiso(*),yiso(*),epini,cfac,um2,al,ee,un,
+      &     sc(3),dep3(3,3),cn,dcn,cmin,cmax,ca,cb,ga,gb,cc,gc,dp,
+      &     tolc,wold,scp(3),scm(3),dum3(3,3),gdum,dpdum,dsdc(3),
+-     &     deps(3),h,dc,dpde(3),dpdc,den,x(3),trx,cs
++     &     deps(3),h,dc,dpde(3),dpdc,den,x(3),trx,cs,pmw(5)
+ !
+       cmin=yiso(1)
+       cmax=yiso(1)
+@@ -1400,7 +1446,8 @@
+       tolc=1.d-12*max(dabs(cmin),dabs(cmax))
+       call llt_ctab(xiso,yiso,niso,epini,cn,dcn)
+       call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &     un,cn,sc,dep3,gc,dp,iok,ihyp)
++     &     un,cn,sc,dep3,gc,dp,iok,ihyp,
++     &     pmw)
+       if(iok.eq.0) return
+       cs=cn
+       if(dabs(gc).le.tolc) goto 50
+@@ -1412,7 +1459,8 @@
+         ca=cmin
+         cs=ca
+         call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,
+-     &       ee,un,cs,sc,dep3,gc,dp,iok,ihyp)
++     &       ee,un,cs,sc,dep3,gc,dp,iok,ihyp,
++     &     pmw)
+         if(iok.eq.0) return
+         if(dabs(gc).le.tolc) goto 50
+         if(gc.gt.0.d0) then
+@@ -1426,7 +1474,8 @@
+         cb=cmax
+         cs=cb
+         call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,
+-     &       ee,un,cs,sc,dep3,gc,dp,iok,ihyp)
++     &       ee,un,cs,sc,dep3,gc,dp,iok,ihyp,
++     &     pmw)
+         if(iok.eq.0) return
+         if(dabs(gc).le.tolc) goto 50
+         if(gc.lt.0.d0) then
+@@ -1451,7 +1500,8 @@
+           wold=dabs(cb-ca)
+         endif
+         call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &       un,cc,sc,dep3,gc,dp,iok,ihyp)
++     &       un,cc,sc,dep3,gc,dp,iok,ihyp,
++     &     pmw)
+         if(iok.eq.0) return
+         cs=cc
+         if((dabs(gc).le.tolc).or.(dabs(cb-ca).le.tolc)) goto 50
+@@ -1481,9 +1531,11 @@
+ !
+       dc=1.d-7*max(dabs(cs),1.d-3*max(dabs(cmin),dabs(cmax)))
+       call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &     un,cs+dc,scp,dum3,gdum,dpdum,iokp,ihyp)
++     &     un,cs+dc,scp,dum3,gdum,dpdum,iokp,ihyp,
++     &     pmw)
+       call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &     un,cs-dc,scm,dum3,gdum,dpdum,iokm,ihyp)
++     &     un,cs-dc,scm,dum3,gdum,dpdum,iokm,ihyp,
++     &     pmw)
+       if((iokp.ne.1).or.(iokm.ne.1)) then
+         iok=0
+         return
+@@ -1930,3 +1982,758 @@
+       enddo
+       return
+       end
++!
++!     Issue 024 (2026-12-03): Abaqus's Mohr-Coulomb flow potential,
++!     *MOHR COULOMB, ECCENTRICITY=eps, DEVIATORIC ECCENTRICITY=e.
++!     Yield: the sharp Mohr-Coulomb surface (and the optional Rankine
++!     cap of the cut-off law, patch 0017), unchanged.  Flow on the
++!     Mohr-Coulomb surface (Abaqus Theory Guide 4.4.5):
++!       G = sqrt((eps c0 tan(psi))^2 + (R_mw(Theta,e) q)^2) - p tan(psi)
++!       R_mw = (4(1-e^2)cos^2(Theta) + (2e-1)^2) / (2(1-e^2)cos(Theta)
++!              + (2e-1) sqrt(4(1-e^2)cos^2(Theta) + 5e^2 - 4e))
++!              * (3 - sin(phi)) / (6 cos(phi)),
++!     c0 the cohesion at zero plastic strain; flow on the cap
++!     (Abaqus Analysis User's Guide 23.3.3):
++!       G_t = sqrt((0.1 st0)^2 + (R_t(Theta,0.6) q)^2) - p,
++!       R_t = R_mw with the factor 1/3, st0 the initial tensile strength.
++!     Principal stresses, tension positive, sb(1) >= sb(2) >= sb(3).
++!     Both potentials are convex isotropic functions, so the return
++!     keeps the principal order and the yield functions are linear in
++!     the ordered stresses (MC: sigma_1 and sigma_3; cap: sigma_1).
++!     The only nonlinearity is the C1 potential: no corner or apex
++!     active sets are needed.  Newton on (sigma, dl) for the active
++!     sets {MC}, {cap}, {MC, cap}; the first admissible one is taken.
++!     Gradients analytic, Hessians by central differences of the
++!     gradient.  Full Newton can overshoot across the principal order
++!     near an edge and converge to a spurious, inadmissible root; it is
++!     then replaced by bracketed scalar roots in the multipliers: for a
++!     fixed multiplier the stress follows from the smooth, monotone
++!     equation s + dl D grad G(s) = sb (unique and order-preserving
++!     for convex G), solved by continuation (llt_mwnest).  Consistent
++!     (non-symmetric) principal tangent dep3 = [J^-1]_(sigma,sigma) D.
++!     pmw: eps, e, c0, st0, cap flag (1: the cut-off cap is active).
++!     iok=0: no admissible return (cutback).
++!
++      subroutine llt_mcmw(sb,xk,xm,coh,st,pmw,um2,al,sc,dep3,iok)
++!
++      implicit none
++      integer iok,i,j,k,n,iset,nact,kind(2),it,ls,ising,ncap,iokg,
++     &     iadm
++      real*8 sb(3),xk,xm,coh,st,pmw(5),um2,al,sc(3),dep3(3,3),
++     &     sp,cp,spsi,tpsi,dm(3,3),af(3,2),bf(2),scale,tol,
++     &     s(3),x(5),r(5),rn,aj(5,5),b(5,3),dx(5),xt(5),
++     &     rt(5),rnt,step,par(4,2),dlmin
++!
++      iok=0
++      sp=(xk-1.d0)/(xk+1.d0)
++      cp=dsqrt(1.d0-sp*sp)
++      spsi=(xm-1.d0)/(xm+1.d0)
++      tpsi=spsi/dsqrt(1.d0-spsi*spsi)
++      ncap=nint(pmw(5))
++!
++      do i=1,3
++        do j=1,3
++          dm(i,j)=al
++        enddo
++        dm(i,i)=al+um2
++      enddo
++!
++!     linear yield functions in the ordered principal stresses
++!
++      af(1,1)=(1.d0+sp)/(2.d0*cp)
++      af(2,1)=0.d0
++      af(3,1)=(sp-1.d0)/(2.d0*cp)
++      bf(1)=coh
++      af(1,2)=1.d0
++      af(2,2)=0.d0
++      af(3,2)=0.d0
++      bf(2)=st
++!
++!     potentials: (R_mc(pi/3) or 1/3, tan(psi) or 1, a, e)
++!
++      par(1,1)=(3.d0-sp)/(6.d0*cp)
++      par(2,1)=tpsi
++      par(3,1)=pmw(1)*pmw(3)*tpsi
++      par(4,1)=pmw(2)
++      par(1,2)=1.d0/3.d0
++      par(2,2)=1.d0
++      par(3,2)=0.1d0*pmw(4)
++      par(4,2)=0.6d0
++!
++      scale=max(dabs(sb(1)),dabs(sb(2)),dabs(sb(3)),dabs(coh))
++      if(ncap.eq.1) scale=max(scale,dabs(st))
++      tol=1.d-9*scale
++      dlmin=-1.d-12*scale/um2
++!
++      do iset=1,3
++        if(iset.eq.1) then
++          nact=1
++          kind(1)=1
++        elseif(ncap.eq.0) then
++          return
++        elseif(iset.eq.2) then
++          nact=1
++          kind(1)=2
++        else
++          nact=2
++          kind(1)=1
++          kind(2)=2
++        endif
++        n=3+nact
++!
++!       Newton with a residual-norm line search from the trial stress
++!
++        do i=1,3
++          x(i)=sb(i)
++        enddo
++        do k=1,nact
++          x(3+k)=0.d0
++        enddo
++        call llt_mwres(x,sb,nact,kind,dm,af,bf,par,scale,r,rn,
++     &       aj,iokg)
++        if(iokg.eq.0) cycle
++        do it=1,100
++          if(rn.le.1.d-13) exit
++          do i=1,n
++            b(i,1)=-r(i)
++          enddo
++          call llt_mwlin(aj,n,b,1,ising)
++          if(ising.ne.0) exit
++          do i=1,n
++            dx(i)=b(i,1)
++          enddo
++          step=1.d0
++          do ls=1,40
++            do i=1,n
++              xt(i)=x(i)+step*dx(i)
++            enddo
++            call llt_mwres(xt,sb,nact,kind,dm,af,bf,par,scale,rt,
++     &           rnt,aj,iokg)
++            if((iokg.eq.1).and.(rnt.lt.rn)) exit
++            step=0.5d0*step
++          enddo
++          if((iokg.eq.0).or.(rnt.ge.rn)) exit
++          do i=1,n
++            x(i)=xt(i)
++            r(i)=rt(i)
++          enddo
++          rn=rnt
++        enddo
++        iadm=0
++        if(rn.le.1.d-13) call llt_mwadm(x,nact,iset,ncap,af,coh,st,
++     &       tol,dlmin,iadm)
++        if(iadm.eq.0) then
++!         fallback: bracketed roots in the multipliers
++          call llt_mwnest(sb,nact,kind,dm,af,bf,par,scale,x,iokg)
++          if(iokg.eq.0) goto 10
++          call llt_mwadm(x,nact,iset,ncap,af,coh,st,tol,dlmin,iadm)
++          if(iadm.eq.0) goto 10
++        endif
++        do i=1,3
++          s(i)=x(i)
++        enddo
++!
++!       consistent tangent from the converged Jacobian
++!
++        call llt_mwres(x,sb,nact,kind,dm,af,bf,par,scale,r,rn,aj,
++     &       iokg)
++        if(iokg.eq.0) goto 10
++        do j=1,3
++          do i=1,n
++            b(i,j)=0.d0
++          enddo
++          b(j,j)=1.d0/scale
++        enddo
++!       the equations are scaled by 1/scale: d sigma/d sigma_trial
++!       = J^-1 (I/scale)
++        call llt_mwlin(aj,n,b,3,ising)
++        if(ising.ne.0) goto 10
++        do i=1,3
++          sc(i)=s(i)
++          do j=1,3
++            dep3(i,j)=b(i,1)*dm(1,j)+b(i,2)*dm(2,j)+b(i,3)*dm(3,j)
++          enddo
++        enddo
++        iok=1
++        return
++ 10     continue
++      enddo
++      return
++      end
++!
++!     admissibility of a return x = (s, dl): multipliers >= 0, the
++!     inactive surface not violated, principal order kept; iadm = 1
++!
++      subroutine llt_mwadm(x,nact,iset,ncap,af,coh,st,tol,dlmin,iadm)
++!
++      implicit none
++      integer nact,iset,ncap,iadm,k
++      real*8 x(5),af(3,2),coh,st,tol,dlmin,fmc,fcap
++!
++      iadm=0
++      do k=1,nact
++        if(x(3+k).lt.dlmin) return
++      enddo
++      fmc=af(1,1)*x(1)+af(3,1)*x(3)-coh
++      fcap=x(1)-st
++!     Active surfaces require equality, not only admissible stresses.
++      if((iset.ne.2).and.(dabs(fmc).gt.tol)) return
++      if((iset.ne.1).and.(dabs(fcap).gt.tol)) return
++      if((iset.eq.2).and.(fmc.gt.tol)) return
++      if((iset.eq.1).and.(ncap.eq.1).and.(fcap.gt.tol)) return
++      if((x(1)-x(2).lt.-tol).or.(x(2)-x(3).lt.-tol)) return
++      iadm=1
++      return
++      end
++!
++!     fallback return by bracketed roots in the multipliers.
++!     nact = 1: dl of surface kind(1) with f(dl) = 0;
++!     nact = 2: outer root in the Mohr-Coulomb multiplier dl1 of
++!     F_mc(s(dl1, dl2(dl1))), dl2(dl1) the cap root for fixed dl1.
++!     iok = 0: no root with positive multipliers.
++!
++      subroutine llt_mwnest(sb,nact,kind,dm,af,bf,par,scale,x,iok)
++!
++      implicit none
++      integer nact,kind(2),iok,i,it,iside,iokr,ls
++      real*8 sb(3),dm(3,3),af(3,2),bf(2),par(4,2),scale,x(5),s(3),
++     &     sa(3),g(3),a,b,fa,fb,c,fc,dl2,d2a,d2b,wold
++!
++      iok=0
++      do i=1,3
++        s(i)=sb(i)
++      enddo
++      if(nact.eq.1) then
++        call llt_mwroot1(sb,kind(1),0,0.d0,dm,af,bf,par,scale,x(4),
++     &       s,iokr)
++        if(iokr.ne.1) return
++        do i=1,3
++          x(i)=s(i)
++        enddo
++        iok=1
++        return
++      endif
++!
++!     two surfaces: h(dl1) = F_mc(s(dl1, dl2(dl1)))/scale
++!
++      a=0.d0
++      call llt_mwroot1(sb,2,1,a,dm,af,bf,par,scale,d2a,s,iokr)
++      if(iokr.ne.1) return
++      fa=(af(1,1)*s(1)+af(3,1)*s(3)-bf(1))/scale
++      if(fa.le.0.d0) return
++      do i=1,3
++        sa(i)=s(i)
++      enddo
++!     first trial: the cutting-plane estimate of the MC multiplier
++      call llt_mwgrad(s,par(1,1),g,iokr)
++      if(iokr.eq.0) return
++      b=0.d0
++      do i=1,3
++        b=b+af(i,1)*(dm(i,1)*g(1)+dm(i,2)*g(2)+dm(i,3)*g(3))
++      enddo
++      if(b.le.0.d0) return
++      b=fa*scale/b
++      fb=fa
++      d2b=d2a
++      do it=1,60
++        do i=1,3
++          s(i)=sa(i)
++        enddo
++        call llt_mwroot1(sb,2,1,b,dm,af,bf,par,scale,d2b,s,iokr)
++!       The positive-multiplier branch can end beyond the root.
++        if(iokr.ne.1) then
++          b=0.5d0*(a+b)
++          if(b.le.a) return
++          cycle
++        endif
++        fb=(af(1,1)*s(1)+af(3,1)*s(3)-bf(1))/scale
++        if(fb.le.0.d0) exit
++        a=b
++        fa=fb
++        d2a=d2b
++        do i=1,3
++          sa(i)=s(i)
++        enddo
++        b=2.d0*b
++      enddo
++      if(fb.gt.0.d0) return
++!
++!     Illinois regula falsi in [a, b], fa > 0 >= fb
++!
++      iside=0
++      wold=b-a
++      c=b
++      fc=fb
++      dl2=d2b
++      do it=1,200
++        if((dabs(fc).le.1.d-15).or.(b-a.le.1.d-15*b)) exit
++        c=b-fb*(b-a)/(fb-fa)
++        if((c.le.a).or.(c.ge.b)) c=0.5d0*(a+b)
++        if(mod(it,4).eq.0) then
++          if(b-a.gt.0.5d0*wold) c=0.5d0*(a+b)
++          wold=b-a
++        endif
++!       Retry failed refinement closer to the converged lower endpoint.
++        do ls=1,40
++          do i=1,3
++            s(i)=sa(i)
++          enddo
++          call llt_mwroot1(sb,2,1,c,dm,af,bf,par,scale,dl2,s,iokr)
++          if(iokr.eq.1) exit
++          c=0.5d0*(a+c)
++          if(c.le.a) return
++        enddo
++        if(iokr.ne.1) return
++        fc=(af(1,1)*s(1)+af(3,1)*s(3)-bf(1))/scale
++        if(fc.gt.0.d0) then
++          a=c
++          fa=fc
++          do i=1,3
++            sa(i)=s(i)
++          enddo
++          if(iside.eq.1) fb=0.5d0*fb
++          iside=1
++        else
++          b=c
++          fb=fc
++          if(iside.eq.-1) fa=0.5d0*fa
++          iside=-1
++        endif
++      enddo
++      do i=1,3
++        x(i)=s(i)
++      enddo
++      x(4)=c
++      x(5)=dl2
++      iok=1
++      return
++      end
++!
++!     dl >= 0 with f(dl) = (af_kk . s - bf_kk)/scale = 0, s the
++!     stress for the flow of surface kk with multiplier dl plus (kfix
++!     > 0) the flow of surface kfix with the fixed multiplier dlfix.
++!     s: start on input (continuation), solution on output.
++!     iok = 1 root found; 2 f(0) <= 0 (no flow of kk needed); 0 fail
++!
++      subroutine llt_mwroot1(sb,kk,kfix,dlfix,dm,af,bf,par,scale,
++     &     dl,s,iok)
++!
++      implicit none
++      integer kk,kfix,iok,i,it,iside,iokr,nact,kind(2),ls
++      real*8 sb(3),dlfix,dm(3,3),af(3,2),bf(2),par(4,2),scale,dl,
++     &     s(3),sa(3),a,b,c,fa,fb,fc,dls(2),g(3),den,wold
++!
++      iok=0
++      nact=1
++      kind(1)=kk
++      dls(1)=0.d0
++      if(kfix.gt.0) then
++        nact=2
++        kind(2)=kfix
++        dls(2)=dlfix
++      endif
++      a=0.d0
++      call llt_mwin(sb,dls,nact,kind,dm,par,scale,s,iokr)
++      if(iokr.eq.0) return
++      fa=(af(1,kk)*s(1)+af(2,kk)*s(2)+af(3,kk)*s(3)-bf(kk))/scale
++      if(fa.le.0.d0) then
++        dl=0.d0
++        iok=2
++        return
++      endif
++      do i=1,3
++        sa(i)=s(i)
++      enddo
++      call llt_mwgrad(s,par(1,kk),g,iokr)
++      if(iokr.eq.0) return
++      den=0.d0
++      do i=1,3
++        den=den+af(i,kk)*(dm(i,1)*g(1)+dm(i,2)*g(2)+dm(i,3)*g(3))
++      enddo
++      if(den.le.0.d0) return
++      b=fa*scale/den
++      fb=fa
++      do it=1,60
++        do i=1,3
++          s(i)=sa(i)
++        enddo
++        dls(1)=b
++        call llt_mwin(sb,dls,nact,kind,dm,par,scale,s,iokr)
++!       A failed expansion need not exclude a root before that trial.
++        if(iokr.eq.0) then
++          b=0.5d0*(a+b)
++          if(b.le.a) return
++          cycle
++        endif
++        fb=(af(1,kk)*s(1)+af(2,kk)*s(2)+af(3,kk)*s(3)-bf(kk))/scale
++        if(fb.le.0.d0) exit
++        a=b
++        fa=fb
++        do i=1,3
++          sa(i)=s(i)
++        enddo
++        b=2.d0*b
++      enddo
++      if(fb.gt.0.d0) return
++      iside=0
++      wold=b-a
++      c=b
++      fc=fb
++      do it=1,200
++        if((dabs(fc).le.1.d-15).or.(b-a.le.1.d-15*b)) exit
++        c=b-fb*(b-a)/(fb-fa)
++        if((c.le.a).or.(c.ge.b)) c=0.5d0*(a+b)
++        if(mod(it,4).eq.0) then
++          if(b-a.gt.0.5d0*wold) c=0.5d0*(a+b)
++          wold=b-a
++        endif
++!       Retry failed refinement closer to the converged lower endpoint.
++        do ls=1,40
++          do i=1,3
++            s(i)=sa(i)
++          enddo
++          dls(1)=c
++          call llt_mwin(sb,dls,nact,kind,dm,par,scale,s,iokr)
++          if(iokr.eq.1) exit
++          c=0.5d0*(a+c)
++          if(c.le.a) return
++        enddo
++        if(iokr.eq.0) return
++        fc=(af(1,kk)*s(1)+af(2,kk)*s(2)+af(3,kk)*s(3)-bf(kk))/scale
++        if(fc.gt.0.d0) then
++          a=c
++          fa=fc
++          do i=1,3
++            sa(i)=s(i)
++          enddo
++          if(iside.eq.1) fb=0.5d0*fb
++          iside=1
++        else
++          b=c
++          fb=fc
++          if(iside.eq.-1) fa=0.5d0*fa
++          iside=-1
++        endif
++      enddo
++      dl=c
++      iok=1
++      return
++      end
++!
++!     stress for fixed multipliers: s - sb + D sum dl_k grad G_k(s) = 0
++!     (convex potentials: unique, order-preserving), Newton with a
++!     residual-norm line search from the given s; iok = 0: no
++!     convergence
++!
++      subroutine llt_mwin(sb,dls,nact,kind,dm,par,scale,s,iok)
++!
++      implicit none
++      integer nact,kind(2),iok,i,it,ls,ising
++      real*8 sb(3),dls(2),dm(3,3),par(4,2),scale,s(3),r(3),rn,
++     &     aj(5,5),b(5,3),st(3),rt(3),rnt,step,dx(3),hstep
++!
++      iok=0
++      hstep=1.d-6*max(dabs(s(1)),dabs(s(2)),dabs(s(3)),
++     &     1.d-6*scale)
++      call llt_mwinres(sb,dls,nact,kind,dm,par,scale,s,r,rn,aj,
++     &     hstep,1,iok)
++      if(iok.eq.0) return
++      do it=1,100
++        if(rn.le.1.d-14) then
++          iok=1
++          return
++        endif
++        do i=1,3
++          b(i,1)=-r(i)
++        enddo
++        call llt_mwlin(aj,3,b,1,ising)
++        if(ising.ne.0) then
++          iok=0
++          return
++        endif
++        do i=1,3
++          dx(i)=b(i,1)
++        enddo
++        step=1.d0
++        rnt=rn
++        do ls=1,50
++          do i=1,3
++            st(i)=s(i)+step*dx(i)
++          enddo
++          call llt_mwinres(sb,dls,nact,kind,dm,par,scale,st,rt,rnt,
++     &         aj,hstep,0,iok)
++          if((iok.eq.1).and.(rnt.lt.rn)) exit
++          step=0.5d0*step
++        enddo
++        if((iok.eq.0).or.(rnt.ge.rn)) then
++          iok=0
++          if(rn.le.1.d-12) iok=1
++          return
++        endif
++        do i=1,3
++          s(i)=st(i)
++        enddo
++        call llt_mwinres(sb,dls,nact,kind,dm,par,scale,s,r,rn,aj,
++     &       hstep,1,iok)
++        if(iok.eq.0) return
++      enddo
++      iok=0
++      if(rn.le.1.d-12) iok=1
++      return
++      end
++!
++!     residual of llt_mwin (scaled) and, for ijac = 1, its Jacobian
++!
++      subroutine llt_mwinres(sb,dls,nact,kind,dm,par,scale,s,r,rn,aj,
++     &     hstep,ijac,iok)
++!
++      implicit none
++      integer nact,kind(2),ijac,iok,i,j,k,l
++      real*8 sb(3),dls(2),dm(3,3),par(4,2),scale,s(3),r(3),rn,
++     &     aj(5,5),hstep,g(3),gp(3),gm(3),sw(3),h
++!
++      iok=1
++!     Differentiate local curvature on the returned-stress scale.
++      hstep=1.d-6*max(dabs(s(1)),dabs(s(2)),dabs(s(3)),
++     &     1.d-6*scale)
++      do i=1,3
++        r(i)=(s(i)-sb(i))/scale
++        do j=1,3
++          aj(i,j)=0.d0
++        enddo
++        aj(i,i)=1.d0/scale
++      enddo
++      do k=1,nact
++        if(dls(k).eq.0.d0) cycle
++        call llt_mwgrad(s,par(1,kind(k)),g,iok)
++        if(iok.eq.0) return
++        do i=1,3
++          r(i)=r(i)+dls(k)*(dm(i,1)*g(1)+dm(i,2)*g(2)+dm(i,3)*g(3))
++     &         /scale
++        enddo
++        if(ijac.eq.1) then
++          do j=1,3
++            do i=1,3
++              sw(i)=s(i)
++            enddo
++            sw(j)=s(j)+hstep
++            call llt_mwgrad(sw,par(1,kind(k)),gp,iok)
++            if(iok.eq.0) return
++            sw(j)=s(j)-hstep
++            call llt_mwgrad(sw,par(1,kind(k)),gm,iok)
++            if(iok.eq.0) return
++            do i=1,3
++              do l=1,3
++                h=(gp(l)-gm(l))/(2.d0*hstep)
++                aj(i,j)=aj(i,j)+dls(k)*dm(i,l)*h/scale
++              enddo
++            enddo
++          enddo
++        endif
++      enddo
++      rn=max(dabs(r(1)),dabs(r(2)),dabs(r(3)))
++      return
++      end
++!
++!     residual (scaled), its max norm and the Jacobian of the return
++!     equations  s - sb + D sum dl_k grad G_k(s) = 0,  af_k.s = bf_k
++!
++      subroutine llt_mwres(x,sb,nact,kind,dm,af,bf,par,scale,r,rn,
++     &     aj,iok)
++!
++      implicit none
++      integer nact,kind(2),iok,i,j,k,l,n,kk
++      real*8 x(5),sb(3),dm(3,3),af(3,2),bf(2),par(4,2),scale,r(5),
++     &     rn,aj(5,5),s(3),g(3),gp(3),gm(3),h(3,3),hstep,sw(3),dg(3)
++!
++      n=3+nact
++      iok=1
++      do i=1,3
++        s(i)=x(i)
++        r(i)=(x(i)-sb(i))/scale
++      enddo
++      do i=1,n
++        do j=1,n
++          aj(i,j)=0.d0
++        enddo
++      enddo
++      do i=1,3
++        aj(i,i)=1.d0
++      enddo
++      hstep=1.d-6*max(dabs(s(1)),dabs(s(2)),dabs(s(3)),
++     &     1.d-6*scale)
++      do k=1,nact
++        kk=kind(k)
++        call llt_mwgrad(s,par(1,kk),g,iok)
++        if(iok.eq.0) return
++        do j=1,3
++          do i=1,3
++            sw(i)=s(i)
++          enddo
++          sw(j)=s(j)+hstep
++          call llt_mwgrad(sw,par(1,kk),gp,iok)
++          if(iok.eq.0) return
++          sw(j)=s(j)-hstep
++          call llt_mwgrad(sw,par(1,kk),gm,iok)
++          if(iok.eq.0) return
++          do i=1,3
++            h(i,j)=(gp(i)-gm(i))/(2.d0*hstep)
++          enddo
++        enddo
++        do i=1,3
++          dg(i)=dm(i,1)*g(1)+dm(i,2)*g(2)+dm(i,3)*g(3)
++          r(i)=r(i)+x(3+k)*dg(i)/scale
++          aj(i,3+k)=dg(i)/scale
++          do j=1,3
++            do l=1,3
++              aj(i,j)=aj(i,j)+x(3+k)*dm(i,l)*h(l,j)
++            enddo
++          enddo
++        enddo
++        r(3+k)=(af(1,kk)*s(1)+af(2,kk)*s(2)+af(3,kk)*s(3)-bf(kk))
++     &       /scale
++        do j=1,3
++          aj(3+k,j)=af(j,kk)
++        enddo
++      enddo
++!     the stress rows are scaled by 1/scale, the stress columns not
++      do i=1,3
++        do j=1,3
++          aj(i,j)=aj(i,j)/scale
++        enddo
++      enddo
++      do k=1,nact
++        do j=1,3
++          aj(3+k,j)=aj(3+k,j)/scale
++        enddo
++      enddo
++      rn=0.d0
++      do i=1,n
++        rn=max(rn,dabs(r(i)))
++      enddo
++      return
++      end
++!
++!     gradient of G = sqrt(a^2 + (Rc ell(Theta,e) q)^2) + t mean(s)
++!     (= - p t), par = (Rc, t, a, e); cos(Theta) = 3 S_max / (2 q)
++!     with S the deviator; G is symmetric, so the largest component
++!     defines Theta in [0, pi/3].  iok=0 for a = 0 at q = 0.
++!
++      subroutine llt_mwgrad(s,par,gr,iok)
++!
++      implicit none
++      integer iok,i,im
++      real*8 s(3),par(4),gr(3),pm,sd(3),q,c,e,a1,w,ell,dell,num,den,
++     &     dnum,dden,u,dq,qdc,du,den2,smax
++!
++      iok=1
++      pm=(s(1)+s(2)+s(3))/3.d0
++      smax=0.d0
++      do i=1,3
++        sd(i)=s(i)-pm
++        gr(i)=par(2)/3.d0
++        smax=max(smax,dabs(s(i)))
++      enddo
++      q=dsqrt(1.5d0*(sd(1)*sd(1)+sd(2)*sd(2)+sd(3)*sd(3)))
++      if(q.le.1.d-14*max(smax,1.d-300)) then
++        if(par(3).le.0.d0) iok=0
++        return
++      endif
++      im=1
++      if(sd(2).gt.sd(im)) im=2
++      if(sd(3).gt.sd(im)) im=3
++      c=1.5d0*sd(im)/q
++      c=min(1.d0,max(0.5d0,c))
++      e=par(4)
++      a1=1.d0-e*e
++      w=dsqrt(max(0.d0,4.d0*a1*c*c+5.d0*e*e-4.d0*e))
++      num=4.d0*a1*c*c+(2.d0*e-1.d0)**2
++      den=2.d0*a1*c+(2.d0*e-1.d0)*w
++      dnum=8.d0*a1*c
++      if(w.gt.0.d0) then
++        dden=2.d0*a1+(2.d0*e-1.d0)*4.d0*a1*c/w
++      else
++        dden=2.d0*a1
++      endif
++      ell=num/den
++      dell=(dnum*den-num*dden)/(den*den)
++      u=par(1)*ell*q
++      den2=dsqrt(par(3)*par(3)+u*u)
++      if(den2.le.0.d0) then
++        iok=0
++        return
++      endif
++      do i=1,3
++        dq=1.5d0*sd(i)/q
++        if(i.eq.im) then
++          qdc=1.5d0*(1.d0-1.d0/3.d0)-c*dq
++        else
++          qdc=1.5d0*(-1.d0/3.d0)-c*dq
++        endif
++        du=par(1)*(dell*qdc+ell*dq)
++        gr(i)=gr(i)+u*du/den2
++      enddo
++      return
++      end
++!
++!     a(n,n) x = b(n,nrhs) by Gaussian elimination with partial
++!     pivoting (n <= 5); the solution overwrites b; ising=1: singular
++!
++      subroutine llt_mwlin(a0,n,b,nrhs,ising)
++!
++      implicit none
++      integer n,nrhs,ising,i,j,k,ip
++      real*8 a0(5,5),a(5,5),b(5,3),t,amax
++!
++      ising=0
++      do i=1,n
++        do j=1,n
++          a(i,j)=a0(i,j)
++        enddo
++      enddo
++      do k=1,n
++        ip=k
++        amax=dabs(a(k,k))
++        do i=k+1,n
++          if(dabs(a(i,k)).gt.amax) then
++            amax=dabs(a(i,k))
++            ip=i
++          endif
++        enddo
++        if(amax.le.1.d-300) then
++          ising=1
++          return
++        endif
++        if(ip.ne.k) then
++          do j=1,n
++            t=a(k,j)
++            a(k,j)=a(ip,j)
++            a(ip,j)=t
++          enddo
++          do j=1,nrhs
++            t=b(k,j)
++            b(k,j)=b(ip,j)
++            b(ip,j)=t
++          enddo
++        endif
++        do i=k+1,n
++          t=a(i,k)/a(k,k)
++          do j=k,n
++            a(i,j)=a(i,j)-t*a(k,j)
++          enddo
++          do j=1,nrhs
++            b(i,j)=b(i,j)-t*b(k,j)
++          enddo
++        enddo
++      enddo
++      do j=1,nrhs
++        do i=n,1,-1
++          t=b(i,j)
++          do k=i+1,n
++            t=t-a(i,k)*b(k,j)
++          enddo
++          b(i,j)=t/a(i,i)
++        enddo
++      enddo
++      return
++      end
+diff --git a/src/mohrcoulombs.f b/src/mohrcoulombs.f
+--- a/src/mohrcoulombs.f
++++ b/src/mohrcoulombs.f
+@@ -32,7 +32,7 @@
+      &     n,key,i,iperturb(*),iend,ncmat_,irstrt(*),iline,ipol,inl,
+      &     ipoinp(2,*),inp(3,*),ipoinpc(0:*),iplas,nstate_,ihyp
+ !     
+-      real*8 elcon(0:ncmat_,ntmat_,*),conversion
++      real*8 elcon(0:ncmat_,ntmat_,*),conversion,ecc,decc
+ !     
+       ntmat=0
+       iperturb(1)=3
+@@ -61,10 +61,40 @@
+ !     HYPERBOLIC (issue 022): hyperbolic Mohr envelope with the
+ !     tensile strength of the cut-off law, flag stored in elcon(5)
+ !
++!     ECCENTRICITY / DEVIATORIC ECCENTRICITY (issue 024): Abaqus's
++!     Menetrey-Willam flow potential with the sharp Mohr-Coulomb
++!     yield surface; meridional eccentricity (default 0.1) in
++!     elcon(6), deviatoric eccentricity in elcon(7) (0: the Abaqus
++!     default (3-sin(phi))/(3+sin(phi)) from the current phi).
++!     Either parameter switches the potential on; elcon(6) = 0 keeps
++!     the original Mohr-Coulomb flow rule.
++!
+       ihyp=0
++      ecc=0.d0
++      decc=0.d0
+       do i=2,n
+         if(textpart(i)(1:10).eq.'HYPERBOLIC') then
+           ihyp=1
++        elseif(textpart(i)(1:23).eq.'DEVIATORICECCENTRICITY=') then
++          read(textpart(i)(24:43),'(f20.0)',iostat=istat) decc
++          if((istat.gt.0).or.(decc.le.0.5d0).or.(decc.gt.1.d0)) then
++            write(*,*) '*ERROR reading *MOHR COULOMB:'
++            write(*,*) '       DEVIATORIC ECCENTRICITY must lie'
++            write(*,*) '       in (1/2, 1]'
++            call inputerror(inpc,ipoinpc,iline,
++     &           "MOHR COULOMB%",ier)
++            return
++          endif
++          if(ecc.eq.0.d0) ecc=0.1d0
++        elseif(textpart(i)(1:13).eq.'ECCENTRICITY=') then
++          read(textpart(i)(14:33),'(f20.0)',iostat=istat) ecc
++          if((istat.gt.0).or.(ecc.le.0.d0)) then
++            write(*,*) '*ERROR reading *MOHR COULOMB:'
++            write(*,*) '       ECCENTRICITY must be positive'
++            call inputerror(inpc,ipoinpc,iline,
++     &           "MOHR COULOMB%",ier)
++            return
++          endif
+         else
+           write(*,*) 
+      &         '*WARNING reading *MOHR COULOMB:'
+@@ -76,6 +106,15 @@
+         endif
+       enddo
+ !     
++      if((ihyp.eq.1).and.(ecc.gt.0.d0)) then
++        write(*,*) '*ERROR reading *MOHR COULOMB: HYPERBOLIC cannot'
++        write(*,*) '       be combined with ECCENTRICITY or'
++        write(*,*) '       DEVIATORIC ECCENTRICITY'
++        call inputerror(inpc,ipoinpc,iline,
++     &       "MOHR COULOMB%",ier)
++        return
++      endif
++!
+       nelcon(1,nmat)=-53
+       nstate_=max(nstate_,7)
+ c     !
+@@ -126,6 +165,8 @@
+         elcon(4,ntmat,nmat)=(1.d0+dsin(elcon(4,ntmat,nmat)))/
+      &       (1.d0-dsin(elcon(4,ntmat,nmat)))
+         elcon(5,ntmat,nmat)=dble(ihyp)
++        elcon(6,ntmat,nmat)=ecc
++        elcon(7,ntmat,nmat)=decc
+ !        
+         read(textpart(3)(1:20),'(f20.0)',iostat=istat) 
+      &       elcon(0,ntmat,nmat)
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -456,6 +456,9 @@
+         for(mct=0;mct<nelcon[2*mcimat+1];mct++){
+           mcbase=(*ncmat_+1)*(*ntmat_)*mcimat+(*ncmat_+1)*mct;
+           if(elcon[mcbase+3]!=elcon[mcbase+4]) mc_asym=1;
++          /* Abaqus flow potential (issue 024): deviatoric flow is
++             always nonassociated */
++          if((*ncmat_>=6)&&(elcon[mcbase+6]>0.)) mc_asym=1;
+         }
+         for(mct=0;mct<nplicon[(*ntmat_+1)*mcimat];mct++){
+           ITG mcp,mcn=nplicon[(*ntmat_+1)*mcimat+mct+1];
+-- 
+2.43.0
+

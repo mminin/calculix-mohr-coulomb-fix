@@ -1,0 +1,449 @@
+From 0c8467dc7494618b93cb935565ee6c8fd963e887 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Tue, 24 Nov 2026 15:09:00 -0700
+Subject: [PATCH] Integrate cylindrical arc-length control for proportional
+ nodal loads
+
+Parse STATIC,RIKS, solve residual and reference directions with one SPOOLES factorization, select the arc intersection by predictor angle, and restore the load factor on cutbacks. Report accepted arc, load factor, stiffness parameter and monitored displacements in a full-precision history and annotate DAT/STA/FRD output. Reject unsupported changing fields and invalid controls; ordinary steps retain their path.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/nonlingeo.c |  95 ++++++++++++++++++++++++++++++--
+ src/riks.h      | 141 ++++++++++++++++++++++++++++++++++++++++++++++++
+ src/statics.f   |  27 +++++++++-
+ 3 files changed, 257 insertions(+), 6 deletions(-)
+ create mode 100644 src/riks.h
+
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 98f63ba..f470b0b 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -19,6 +19,7 @@
+ #include <math.h>
+ #include <stdlib.h>
+ #include "CalculiX.h"
++#include "riks.h"
+ #include "mortar.h"
+ #ifdef SPOOLES
+ #include "spooles.h"
+@@ -175,6 +176,9 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     *xbounactf=NULL,*xloadoldf=NULL,*xloadactf=NULL,*auw=NULL,*volddof=NULL,
+     *qb=NULL,*aloc=NULL,dtmin,*fric=NULL,*aubi=NULL,*auib=NULL;
+ 	 
++  Riks riks={0};
++  ITG riks_idrct=(*idrct==2)?0:*idrct;
++  double riks_dlambda;
+   FILE *f1;
+ 
+   if(filab[4]!=' ') ne1d2d=1;
+@@ -883,6 +887,28 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   
+   /* normalizing the time */
+   
++  if(*idrct==2){
++    if((*nmethod!=1)||(*iexpl!=0)||(*isolver!=0)||(*ithermal>1)||
++       (*ntie>0)||(*nef>0)||(*network>0)||isensitivity)
++      riks_error("this RIKS path requires a mechanical static step, SPOOLES, and no contact, network or sensitivity");
++    for(i=0;i<*nboun;i++) if(xboun[i]!=xbounold[i])
++      riks_error("prescribed displacements must remain constant during RIKS");
++    for(i=0;i<2**nload;i++) if(xload[i]!=xloadold[i])
++      riks_error("varying distributed loads are not yet supported; use equivalent nodal forces");
++    for(i=0;i<7**nbody;i++) if(xbody[i]!=xbodyold[i])
++      riks_error("body loads must remain constant during RIKS");
++    if(*ithermal==1) for(i=0;i<*nk;i++) if(t1[i]!=t1old[i])
++      riks_error("temperature must remain constant during RIKS");
++    for(i=0;i<*nmpc;i++) if(strcmp1(&labmpc[20*i]," ")!=0)
++      riks_error("this RIKS path supports linear equations only");
++    riks_init(&riks,neq[0],*nforc,*tincf,jobnamec);
++    for(i=0;i<*nforc;i++){
++      if(ndirforc[i]>3) riks_error("reference forces must act on translational degrees of freedom");
++      riks.force[i]=xforc[i]-xforcold[i];
++    }
++  }
++
++  if(!riks.active)
+   FORTRAN(checktime,(itpamp,namta,tinc,ttime,amta,tmin,inext,&itp,istep,tper));
+   dtheta=(*tinc)/(*tper);
+ 
+@@ -950,6 +976,14 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 		      ntie,nmpc,ipompc,ikmpc,ilmpc,nodempc,coefmpc,ipobody,
+ 		      iponoel,inoel,ipkon,kon,ielprop,prop,ielmat,shcon,nshcon,
+ 		      rhcon,nrhcon,cocon,ncocon,ntmat_,lakon,set,nset));
++    if(riks.active){
++      for(i=0;i<*nforc;i++) xforcact[i]=xforcold[i]+riks.factor*riks.force[i];
++      for(i=0;i<*nboun;i++) xbounact[i]=xbounold[i];
++      for(i=0;i<2**nload;i++) xloadact[i]=xloadold[i];
++      for(i=0;i<7**nbody;i++) xbodyact[i]=xbodyold[i];
++      if(*ithermal==1) for(i=0;i<*nk;i++) t1act[i]=t1old[i];
++    }
++
+       
+     time=0.;
+     dtime=1.;
+@@ -1528,7 +1562,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     memcpy(&sideloadref[0],&sideload[0],sizeof(char)*20**nload);
+   }
+   
+-  while((1.-theta>1.e-6)||(negpres==1)){
++  while(((1.-theta>1.e-6)||(negpres==1))&&
++        (!riks.active||riks.max_factor<=0.||riks.factor<riks.max_factor)){
+       
+     if(icutb==0){
+ 	  
+@@ -1647,6 +1682,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       memcpy(&sideload[0],&sideloadref[0],sizeof(char)*20**nload);
+     }
+       
++    if(riks.active) riks_begin(&riks,icutb,dtheta**tper);
++
+     /* determining the actual loads at the end of the new increment*/
+       
+     reltime=theta+dtheta;
+@@ -1664,6 +1701,14 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 		      ntie,nmpc,ipompc,ikmpc,ilmpc,nodempc,coefmpc,ipobody,
+ 		      iponoel,inoel,ipkon,kon,ielprop,prop,ielmat,shcon,nshcon,
+ 		      rhcon,nrhcon,cocon,ncocon,ntmat_,lakon,set,nset));
++    if(riks.active){
++      for(i=0;i<*nforc;i++) xforcact[i]=xforcold[i]+riks.factor*riks.force[i];
++      for(i=0;i<*nboun;i++) xbounact[i]=xbounold[i];
++      for(i=0;i<2**nload;i++) xloadact[i]=xloadold[i];
++      for(i=0;i<7**nbody;i++) xbodyact[i]=xbodyold[i];
++      if(*ithermal==1) for(i=0;i<*nk;i++) t1act[i]=t1old[i];
++    }
++
+       
+     for(i=0;i<3;i++){
+       cam[i]=0.;}
+@@ -1697,7 +1742,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 			ithermal,qfn,&mode,&noddiam,trab,inotr,ntrans,orab,
+ 			ielorien,norien,description,sti,&icutb,&iit,&dtime,qa,
+ 			vold,qam,ram1,ram2,ram,cam,uam,&ntg,ttime,&icntrl,
+-			&theta,&dtheta,veold,vini,idrct,tper,&istab,tmax, 
++			&theta,&dtheta,veold,vini,&riks_idrct,tper,&istab,tmax, 
+ 			nactdof,b,tmin,ctrl,amta,namta,itpamp,inext,&dthetaref,
+ 			&itp,&jprint,jout,&uncoupled,t1,&iitterm,nelemload,
+ 			nload,nodeboun,nboun,itg,ndirboun,&deltmx,&iflagact,
+@@ -2257,6 +2302,14 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 			  ikmpc,ilmpc,nodempc,coefmpc,ipobody,iponoel,inoel,
+ 			  ipkon,kon,ielprop,prop,ielmat,shcon,nshcon,rhcon,
+ 			  nrhcon,cocon,ncocon,ntmat_,lakon,set,nset));
++    if(riks.active){
++      for(i=0;i<*nforc;i++) xforcact[i]=xforcold[i]+riks.factor*riks.force[i];
++      for(i=0;i<*nboun;i++) xbounact[i]=xbounold[i];
++      for(i=0;i<2**nload;i++) xloadact[i]=xloadold[i];
++      for(i=0;i<7**nbody;i++) xbodyact[i]=xbodyold[i];
++      if(*ithermal==1) for(i=0;i<*nk;i++) t1act[i]=t1old[i];
++    }
++
+ 
+ 	for(i=0;i<3;i++){
+ 	  cam[i]=0.;}
+@@ -2286,7 +2339,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 			    ithermal,qfn,&mode,&noddiam,trab,inotr,ntrans,orab,
+ 			    ielorien,norien,description,sti,&icutb,&iit,&dtime,
+ 			    qa,vold,qam,ram1,ram2,ram,cam,uam,&ntg,ttime,
+-			    &icntrl,&theta,&dtheta,veold,vini,idrct,tper,
++			    &icntrl,&theta,&dtheta,veold,vini,&riks_idrct,tper,
+ 			    &istab,tmax,nactdof,b,tmin,ctrl,amta,namta,itpamp,
+ 			    inext,&dthetaref,&itp,&jprint,jout,&uncoupled,t1,
+ 			    &iitterm,nelemload,nload,nodeboun,nboun,itg,
+@@ -2511,6 +2564,9 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+           }
+         }
+ 
++        if(riks.active) for(i=0;i<*nforc;i++)
++          xforcact[i]=xforcold[i]+riks.factor*riks.force[i];
++
+ 	mafillsmmain(co,nk,kon,ipkon,lakon,ne,nodeboun,ndirboun,xbounact,nboun,
+ 		     ipompc,nodempc,coefmpc,nmpc,nodeforc,ndirforc,xforcact,
+ 		     nforc,nelemload,sideload,xloadact,nload,xbodyact,ipobody,
+@@ -2870,8 +2926,31 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	if(*isolver==0){
+ #ifdef SPOOLES
+ 	  if(*ithermal<2){
++            if(riks.active){
++              ITG rhs=1;
++              double reference_norm=0.;
++              if(neq[0]!=riks.n) riks_error("the active equation topology changed");
++              memset(riks.reference,0,(size_t)riks.n*sizeof(double));
++              FORTRAN(mafillsmforc,(nforc,ndirforc,nodeforc,riks.force,nactdof,
++                       riks.reference,ipompc,nodempc,coefmpc,mi,&rhs,fnext,
++                       nmethod,ntrans,inotr,trab,co));
++              for(k=0;k<riks.n;k++) reference_norm+=riks.reference[k]*riks.reference[k];
++              if(!isfinite(reference_norm)||reference_norm<=0.)
++                riks_error("reference load has no active mechanical component");
++              spooles_factor(ad,au,adb,aub,&sigma,icol,irow,&neq[0],&nzs[0],
++                             &symmetryflag,&inputformat,&nzs[2]);
++              spooles_solve(b,&neq[0]);
++              memcpy(riks.direction,riks.reference,(size_t)riks.n*sizeof(double));
++              spooles_solve(riks.direction,&neq[0]);
++              spooles_cleanup();
++              riks_displacement(&riks,vold,vini,nactdofinv,mt);
++              riks_dlambda=riks_correct(&riks,b);
++              for(k=0;k<riks.n;k++) fext[k]+=riks_dlambda*riks.reference[k];
++              for(k=0;k<*nforc;k++) xforcact[k]=xforcold[k]+riks.factor*riks.force[k];
++            }else{
+ 	    spooles(ad,au,adb,aub,&sigma,b,icol,irow,&neq[0],&nzs[0],
+ 		    &symmetryflag,&inputformat,&nzs[2]);
++            }
+ 	    /*FORTRAN(writetrilinos,(jq,irow,ad,au,b,&neq[0],&nzs[0],&symmetryflag,
+ 	      &inputformat,co,nk,nactdof,jobnamef,mi));*/
+ 	    
+@@ -3452,6 +3531,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	}
+ 	fflush(stdout);
+ 	  
++        if(riks.active&&riks.failed) qa[2]=0.25;
++
+ 	FORTRAN(writecvg,(istep,&iinc,&icutb,&iit,ne,&ne0,ram,qam,cam,uam,
+ 			  ithermal));
+ 
+@@ -3464,7 +3545,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 			 ithermal,qfn,&mode,&noddiam,trab,inotr,ntrans,orab,
+ 			 ielorien,norien,description,sti,&icutb,&iit,&dtime,qa,
+ 			 vold,qam,ram1,ram2,ram,cam,uam,&ntg,ttime,&icntrl,
+-			 &theta,&dtheta,veold,vini,idrct,tper,&istab,tmax, 
++			 &theta,&dtheta,veold,vini,&riks_idrct,tper,&istab,tmax, 
+ 			 nactdof,b,tmin,ctrl,amta,namta,itpamp,inext,&dthetaref,
+ 			 &itp,&jprint,jout,&uncoupled,t1,&iitterm,nelemload,
+ 			 nload,nodeboun,nboun,itg,ndirboun,&deltmx,&iflagact,
+@@ -3710,6 +3791,9 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 
+     }
+ 
++    if(riks.active&&(icutb==0))
++      riks_accept(&riks,*istep,iinc,theta**tper,vold,vini,nactdofinv,mt,nodeforc[0],description);
++
+     /* output */
+ 
+     if((jout[0]==jprint)&&(icutb==0)){
+@@ -4123,6 +4207,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     }
+   }
+   
++  riks_cleanup(&riks);
+   SFREE(f);SFREE(b);
+   SFREE(xbounact);SFREE(xforcact);SFREE(xloadact);SFREE(xbodyact);
+   
+@@ -4311,7 +4396,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   if((*nmethod==4)&&(*ithermal!=2)&&(*iexpl<=1)&&(icfd==0)){ SFREE(adblump);}
+   // MPADD end
+   
+-  (*ttime)+=(*tper);
++  (*ttime)+=riks.active?time:(*tper);
+   
+   return;
+ }
+diff --git a/src/riks.h b/src/riks.h
+new file mode 100644
+index 0000000..b942843
+--- /dev/null
++++ b/src/riks.h
+@@ -0,0 +1,141 @@
++/* Cylindrical arc-length continuation, GPL-2.0-or-later. */
++#ifndef CCX_RIKS_H
++#define CCX_RIKS_H
++
++typedef struct {
++  ITG active,n,nforce,predictor_set,failed;
++  double factor,accepted_factor,arc,max_factor,stiffness,previous_dlambda;
++  double *force,*reference,*direction,*increment,*predictor,*previous,*weight;
++  FILE *file;
++} Riks;
++
++void FORTRAN(writeriks,(ITG *step,ITG *inc,double *arc,double *factor,
++                       double *stiffness));
++
++static void riks_error(const char *message){
++  fprintf(stderr,"\n *ERROR in STATIC,RIKS: %s\n",message);
++  exit(201);
++}
++
++static double *riks_array(ITG n){
++  double *value=calloc((size_t)n,sizeof(double));
++  if(value==NULL) riks_error("cannot allocate continuation vectors");
++  return value;
++}
++
++static void riks_init(Riks *r,ITG n,ITG nforce,double max_factor,
++                      const char *job){
++  char filename[160];
++  static char previous_file[160]="";
++  ITG i;
++  if(n<=0||nforce<=0) riks_error("a free displacement and a nonzero nodal reference load are required");
++  if(!isfinite(max_factor)) riks_error("maximum load factor must be finite");
++  r->active=1;r->n=n;r->nforce=nforce;r->max_factor=max_factor;
++  r->force=riks_array(nforce);r->reference=riks_array(n);
++  r->direction=riks_array(n);r->increment=riks_array(n);
++  r->predictor=riks_array(n);r->previous=riks_array(n);
++  r->weight=riks_array(n);
++  memcpy(filename,job,132);filename[132]='\0';
++  for(i=131;i>=0;i--){
++    if(filename[i]==' '||filename[i]=='\0') filename[i]='\0';
++    else break;
++  }
++  strcat(filename,".riks");
++  r->file=fopen(filename,strcmp(previous_file,filename)==0?"ab":"wb");
++  if(r->file==NULL) riks_error("cannot open load-factor history");
++  strcpy(previous_file,filename);
++  fprintf(r->file,"# step increment arc_length load_factor stiffness_parameter monitor_node ux uy uz\n");
++}
++
++static void riks_begin(Riks *r,ITG cutbacks,double arc){
++  if(!isfinite(arc)||arc<=0) riks_error("arc increment must be finite and positive");
++  if(cutbacks==0) r->accepted_factor=r->factor;
++  r->factor=r->accepted_factor;r->arc=arc;
++  r->predictor_set=0;r->failed=0;
++}
++
++static double riks_dot(Riks *r,const double *a,const double *b){
++  ITG i;double value=0.;
++  for(i=0;i<r->n;i++) value+=r->weight[i]*a[i]*b[i];
++  return value;
++}
++
++static void riks_displacement(Riks *r,const double *u,const double *initial,
++                              const ITG *inverse,ITG mt){
++  ITG i,id,dof;
++  for(i=0;i<r->n;i++){
++    id=inverse[i];dof=id%mt;
++    r->weight[i]=(dof>=1&&dof<=3)?1.:0.;
++    r->increment[i]=u[id]-initial[id];
++  }
++}
++
++static double riks_correct(Riks *r,double *correction){
++  ITG i;
++  double norm2=riks_dot(r,r->direction,r->direction),norm,sign=1.;
++  double projection=0.,constant,disc,roundoff,root,z1,z2,angle1=0.,angle2=0.,z,dlambda;
++  if(!isfinite(norm2)||norm2<=0.){
++    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
++  }
++  norm=sqrt(norm2);
++  if(!r->predictor_set){
++    if(riks_dot(r,r->direction,r->previous)<0.) sign=-1.;
++    for(i=0;i<r->n;i++) r->predictor[i]=sign*r->direction[i]/norm;
++    r->predictor_set=1;
++  }
++  constant=-r->arc*r->arc;
++  for(i=0;i<r->n;i++){
++    double base=r->increment[i]+correction[i];
++    projection+=r->weight[i]*r->direction[i]/norm*base;
++    constant+=r->weight[i]*base*base;
++  }
++  disc=projection*projection-constant;
++  roundoff=64.*2.2204460492503131e-16*
++    (projection*projection+fabs(constant)+r->arc*r->arc);
++  if(!isfinite(disc)||disc < -roundoff){
++    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
++  }
++  root=sqrt(fmax(0.,disc));z1=-projection+root;z2=-projection-root;
++  for(i=0;i<r->n;i++){
++    double base=r->increment[i]+correction[i],unit=r->direction[i]/norm;
++    angle1+=r->weight[i]*(base+z1*unit)*r->predictor[i];
++    angle2+=r->weight[i]*(base+z2*unit)*r->predictor[i];
++  }
++  z=angle1>=angle2?z1:z2;dlambda=z/norm;
++  if(!isfinite(dlambda)){
++    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
++  }
++  for(i=0;i<r->n;i++) correction[i]+=dlambda*r->direction[i];
++  r->factor+=dlambda;
++  r->stiffness=0.;
++  for(i=0;i<r->n;i++) r->stiffness+=r->reference[i]*r->direction[i];
++  if(r->stiffness!=0.) r->stiffness=1./r->stiffness;
++  return dlambda;
++}
++
++static void riks_accept(Riks *r,ITG step,ITG inc,double arc,
++                        const double *u,const double *initial,
++                        const ITG *inverse,ITG mt,ITG monitor,char *description){
++  ITG i;double delta=r->factor-r->accepted_factor;
++  riks_displacement(r,u,initial,inverse,mt);
++  if(fabs(sqrt(riks_dot(r,r->increment,r->increment))-r->arc)>
++     1.e-7*fmax(r->arc,1.e-20)) riks_error("accepted state violates the arc constraint");
++  for(i=0;i<r->n;i++) r->previous[i]=r->increment[i];
++  if(delta*r->previous_dlambda<0.)
++    printf(" RIKS load-factor turning point near %.12g\n",r->factor);
++  r->previous_dlambda=delta;
++  fprintf(r->file,"%" ITGFORMAT " %" ITGFORMAT " %.17g %.17g %.17g %" ITGFORMAT
++          " %.17g %.17g %.17g\n",step,inc,arc,r->factor,r->stiffness,monitor,
++          u[mt*(monitor-1)+1],u[mt*(monitor-1)+2],u[mt*(monitor-1)+3]);
++  fflush(r->file);
++  printf(" RIKS arc %.12g load factor %.12g stiffness %.12g\n\n",arc,r->factor,r->stiffness);
++  FORTRAN(writeriks,(&step,&inc,&arc,&r->factor,&r->stiffness));
++  snprintf(description,13,"L%+.4E",r->factor);
++}
++
++static void riks_cleanup(Riks *r){
++  if(!r->active) return;
++  fclose(r->file);free(r->force);free(r->reference);free(r->direction);
++  free(r->increment);free(r->predictor);free(r->previous);free(r->weight);
++}
++#endif
+diff --git a/src/statics.f b/src/statics.f
+index 73b8e5d..4cfae2b 100644
+--- a/src/statics.f
++++ b/src/statics.f
+@@ -37,7 +37,7 @@
+ !
+       implicit none
+ !
+-      logical timereset
++      logical timereset,riks
+ !
+       character*1 inpc(*)
+       character*20 labmpc(*),solver
+@@ -56,6 +56,7 @@
+       tmin=0.d0
+       tmax=0.d0
+       timereset=.false.
++      riks=.false.
+ !
+       if(istep.lt.1) then
+          write(*,*) '*ERROR reading *STATIC: *STATIC can only be used'
+@@ -95,6 +96,8 @@
+          elseif((textpart(i)(1:6).eq.'DIRECT').and.
+      &          (textpart(i)(1:9).ne.'DIRECT=NO')) then
+             idrct=1
++         elseif(textpart(i).eq.'RIKS') then
++            riks=.true.
+          elseif(textpart(i)(1:9).eq.'TIMERESET') then
+             timereset=.true.
+          elseif(textpart(i)(1:17).eq.'TOTALTIMEATSTART=') then
+@@ -108,6 +111,16 @@
+      &"*STATIC%")
+          endif
+       enddo
++!
++      if(riks) then
++        if(idrct.eq.1) then
++          write(*,*) '*ERROR: RIKS and DIRECT are incompatible'
++          ier=1
++          return
++        endif
++        idrct=2
++        iperturb(1)=max(2,iperturb(1))
++      endif
+ !
+       if(solver(1:7).eq.'SPOOLES') then
+          isolver=0
+@@ -268,3 +281,15 @@ c            tmin=1.d-5
+       return
+       end
+ 
++
++      subroutine writeriks(istep,iinc,arc,factor,stiffness)
++      implicit none
++      integer istep,iinc
++      real*8 arc,factor,stiffness
++      write(5,100) istep,iinc,arc,factor,stiffness
++      write(8,100) istep,iinc,arc,factor,stiffness
++      flush(5)
++      flush(8)
++ 100  format('# RIKS ',i8,1x,i10,' ARC ',e23.15,
++     &     ' LOAD FACTOR ',e23.15,' STIFFNESS ',e23.15)
++      end
+-- 
+2.43.0
+

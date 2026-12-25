@@ -1,0 +1,695 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Wed, 2 Dec 2026 10:30:00 -0700
+Subject: [PATCH] Add the hyperbolic Mohr envelope option (*MOHR COULOMB,
+ HYPERBOLIC)
+
+With HYPERBOLIC on the *MOHR COULOMB card, the material uses the Mohr
+envelope tau^2 = (c + sigma_n tan phi)^2 - b^2, b = c - sigma_t tan phi
+(compression positive), instead of the sharp Mohr-Coulomb planes meeting the
+Rankine tension cap at a corner. It tends to Mohr-Coulomb under compression
+and has a smooth tip at the tensile strength sigma_t, which holds in
+uniaxial, biaxial and hydrostatic tension. sigma_t is the existing cut-off
+setting (CCX_MC_TCUT_RATIO times the current cohesion, or CCX_MC_TCUT) and
+must lie in (0, c cot phi); HYPERBOLIC without it is an error.
+
+For the Mohr circle of the largest and smallest principal stresses (centre m,
+radius r, tension positive) the state is admissible when r <= d, the
+distance from the centre to the envelope: the hyperbola for centres beyond
+m0 = c tan phi - sigma_t / cos^2 phi in compression, the tip (the cap
+sigma_max <= sigma_t) otherwise. The two pieces meet with continuous
+gradient. Flow: g = sqrt(r^2 + b^2) + m sin psi on the hyperbola side, the
+associated cap of the cut-off law on the tip side. The return solves the
+face, the two edges and the tip by Newton on stress and multipliers and
+returns the consistent (non-symmetric for psi /= phi) tangent; cohesion
+tables use the existing cut-off softening search.
+
+The flag is stored in elcon(5) of the material (ncmat_ >= 5 for
+*MOHR COULOMB, five interpolated constants for Mohr-Coulomb materials).
+Without HYPERBOLIC the results are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/allocation.f b/src/allocation.f
+--- a/src/allocation.f
++++ b/src/allocation.f
+@@ -1649,7 +1649,7 @@
+         enddo
+       elseif(textpart(1)(1:12).eq.'*MOHRCOULOMB') then
+         ntmatl=0
+-        ncmat_=max(4,ncmat_)
++        ncmat_=max(5,ncmat_)
+         do
+           call getnewline(inpc,textpart,istat,n,key,iline,ipol,
+      &         inl,ipoinp,inp,ipoinpc)
+diff --git a/src/materialdata_me.f b/src/materialdata_me.f
+--- a/src/materialdata_me.f
++++ b/src/materialdata_me.f
+@@ -169,7 +169,11 @@
+           elseif(nelconst.eq.-52) then
+             nelconst=5
+           elseif(nelconst.eq.-53) then
+-            nelconst=4
++!           E, nu, k, m and the HYPERBOLIC flag (patch 0023); data
++!           written with four constants (older restart files) read
++!           the flag as 0
++            nelconst=min(5,ncmat_)
++            elconloc(5)=0.d0
+           elseif(nelconst.le.-100) then
+             nelconst=-nelconst-100
+           endif
+diff --git a/src/mohrcoulomb.f b/src/mohrcoulomb.f
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -71,9 +71,9 @@
+ !     LLT tension cut-off + cohesion softening (issues 017/021,
+ !     ported onto release 0001-0007 in issue 027)
+ !
+-      integer llt_tcon,llt_lsoft,llt_icons,iok
++      integer llt_tcon,llt_lsoft,llt_icons,iok,ihyp
+       real*8 llt_tcut,llt_trat,stcur,dep3(3,3),llt_c0,llt_dc0,
+-     &     llt_cfac,llt_dep
++     &     llt_cfac,llt_dep,fhyp
+ !     
+       skew=0.d0
+ !
+@@ -205,8 +205,29 @@
+           stcur=llt_cfac*fiso
+         endif
+       endif
+-      if(((ftrial.le.1.d-10).and.((llt_tcon.eq.0).or.
+-     &     (sb(1)-stcur.le.1.d-10))).or.(ielas.eq.1).or.
++!
++!     issue 022: hyperbolic Mohr envelope (*MOHR COULOMB, HYPERBOLIC),
++!     tensile strength stcur of the cut-off law, 0 < st < c cot(phi)
++!
++      ihyp=nint(elconloc(5))
++      fhyp=1.d0
++      if(ihyp.eq.1) then
++        if(llt_tcon.eq.0) then
++          write(*,*) '*ERROR in *MOHR COULOMB, HYPERBOLIC: no tensile',
++     &         ' strength; set CCX_MC_TCUT_RATIO or CCX_MC_TCUT'
++          call exit(201)
++        endif
++        if((stcur.le.0.d0).or.
++     &       (stcur*(xk-1.d0).ge.2.d0*fiso*dsqrt(xk))) then
++          write(*,*) '*ERROR in *MOHR COULOMB, HYPERBOLIC: the',
++     &         ' tensile strength must lie in (0, c cot(phi))'
++          call exit(201)
++        endif
++        call llt_hypyield(sb,xk,fiso,stcur,fhyp)
++      endif
++      if(((ihyp.eq.0).and.(ftrial.le.1.d-10).and.((llt_tcon.eq.0).or.
++     &     (sb(1)-stcur.le.1.d-10))).or.
++     &     ((ihyp.eq.1).and.(fhyp.le.1.d-10)).or.(ielas.eq.1).or.
+      &     (dtime.lt.1.d-30)) then
+ !     
+ !     updating the plastic fields
+@@ -251,11 +272,16 @@
+ !
+       if(llt_tcon.ne.0) then
+         if(llt_lsoft.eq.0) then
+-          call llt_mctcut(sb,xk,xm,yiso(1),stcur,um2,al,sc,dep3,
+-     &         iok)
++          if(ihyp.eq.1) then
++            call llt_mchyp(sb,xk,xm,yiso(1),stcur,um2,al,sc,dep3,
++     &           iok)
++          else
++            call llt_mctcut(sb,xk,xm,yiso(1),stcur,um2,al,sc,dep3,
++     &           iok)
++          endif
+         else
+           call llt_mcsoft(sb,xk,xm,xiso,yiso,niso,epini,llt_cfac,
+-     &         um2,al,ee,un,llt_icons,sc,dep3,iok)
++     &         um2,al,ee,un,llt_icons,sc,dep3,iok,ihyp)
+         endif
+         if(iok.eq.0) then
+           call mccutofffailure(iel,iint)
+@@ -1339,7 +1365,7 @@
+       end
+ !
+       subroutine llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,
+-     &     al,ee,un,c,sc,dep3,g,dp,iok)
++     &     al,ee,un,c,sc,dep3,g,dp,iok,ihyp)
+ !
+ !     g(c) = c - c_table(epini + dp(c)), dp(c) from the perfectly
+ !     plastic return with cohesion c and st = cfac*c; dp = 0 when
+@@ -1347,11 +1373,14 @@
+ !     possible for c > c_n, i.e. hardening)
+ !
+       implicit none
+-      integer niso,iok,i,j
++      integer niso,iok,i,j,ihyp
+       real*8 sb(3),xk,xm,xiso(*),yiso(*),epini,cfac,um2,al,ee,un,
+-     &     c,sc(3),dep3(3,3),g,dp,deps(3),ct,dct
+-      if((xk*sb(1)-sb(3)-2.d0*c*dsqrt(xk).le.0.d0).and.
+-     &     (sb(1)-cfac*c.le.0.d0)) then
++     &     c,sc(3),dep3(3,3),g,dp,deps(3),ct,dct,fh
++      fh=1.d0
++      if(ihyp.eq.1) call llt_hypyield(sb,xk,c,cfac*c,fh)
++      if(((ihyp.eq.0).and.(xk*sb(1)-sb(3)-2.d0*c*dsqrt(xk).le.0.d0)
++     &     .and.(sb(1)-cfac*c.le.0.d0)).or.
++     &     ((ihyp.eq.1).and.(fh.le.0.d0))) then
+         do i=1,3
+           sc(i)=sb(i)
+           do j=1,3
+@@ -1365,7 +1394,11 @@
+         g=c-ct
+         return
+       endif
+-      call llt_mctcut(sb,xk,xm,c,cfac*c,um2,al,sc,dep3,iok)
++      if(ihyp.eq.1) then
++        call llt_mchyp(sb,xk,xm,c,cfac*c,um2,al,sc,dep3,iok)
++      else
++        call llt_mctcut(sb,xk,xm,c,cfac*c,um2,al,sc,dep3,iok)
++      endif
+       if(iok.eq.0) return
+       call llt_mcdp(sb,sc,ee,un,deps,dp)
+       call llt_ctab(xiso,yiso,niso,epini+dp,ct,dct)
+@@ -1374,7 +1407,7 @@
+       end
+ !
+       subroutine llt_mcsoft(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,
+-     &     al,ee,un,icons,sc,dep3,iok)
++     &     al,ee,un,icons,sc,dep3,iok,ihyp)
+ !
+ !     Mohr-Coulomb + tension cut-off with cohesion c(p) from the
+ !     table and st = cfac*c: root of g(c*) = c* - c(p_n+dp(c*))
+@@ -1384,7 +1417,7 @@
+ !     iok=0: no return (cutback).
+ !
+       implicit none
+-      integer niso,icons,iok,i,j,it,iside,iokp,iokm
++      integer niso,icons,iok,i,j,it,iside,iokp,iokm,ihyp
+       real*8 sb(3),xk,xm,xiso(*),yiso(*),epini,cfac,um2,al,ee,un,
+      &     sc(3),dep3(3,3),cn,dcn,cmin,cmax,ca,cb,ga,gb,cc,gc,dp,
+      &     tolc,wold,scp(3),scm(3),dum3(3,3),gdum,dpdum,dsdc(3),
+@@ -1399,7 +1432,7 @@
+       tolc=1.d-12*max(dabs(cmin),dabs(cmax))
+       call llt_ctab(xiso,yiso,niso,epini,cn,dcn)
+       call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &     un,cn,sc,dep3,gc,dp,iok)
++     &     un,cn,sc,dep3,gc,dp,iok,ihyp)
+       if(iok.eq.0) return
+       cs=cn
+       if(dabs(gc).le.tolc) goto 50
+@@ -1411,7 +1444,7 @@
+         ca=cmin
+         cs=ca
+         call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,
+-     &       ee,un,cs,sc,dep3,gc,dp,iok)
++     &       ee,un,cs,sc,dep3,gc,dp,iok,ihyp)
+         if(iok.eq.0) return
+         if(dabs(gc).le.tolc) goto 50
+         if(gc.gt.0.d0) then
+@@ -1425,7 +1458,7 @@
+         cb=cmax
+         cs=cb
+         call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,
+-     &       ee,un,cs,sc,dep3,gc,dp,iok)
++     &       ee,un,cs,sc,dep3,gc,dp,iok,ihyp)
+         if(iok.eq.0) return
+         if(dabs(gc).le.tolc) goto 50
+         if(gc.lt.0.d0) then
+@@ -1450,7 +1483,7 @@
+           wold=dabs(cb-ca)
+         endif
+         call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &       un,cc,sc,dep3,gc,dp,iok)
++     &       un,cc,sc,dep3,gc,dp,iok,ihyp)
+         if(iok.eq.0) return
+         cs=cc
+         if((dabs(gc).le.tolc).or.(dabs(cb-ca).le.tolc)) goto 50
+@@ -1480,9 +1513,9 @@
+ !
+       dc=1.d-7*max(dabs(cs),1.d-3*max(dabs(cmin),dabs(cmax)))
+       call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &     un,cs+dc,scp,dum3,gdum,dpdum,iokp)
++     &     un,cs+dc,scp,dum3,gdum,dpdum,iokp,ihyp)
+       call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
+-     &     un,cs-dc,scm,dum3,gdum,dpdum,iokm)
++     &     un,cs-dc,scm,dum3,gdum,dpdum,iokm,ihyp)
+       if((iokp.ne.1).or.(iokm.ne.1)) then
+         iok=0
+         return
+@@ -1525,3 +1558,407 @@
+       enddo
+       return
+       end
++!
++!     Issue 022 (2026-12-02): hyperbolic Mohr envelope,
++!     *MOHR COULOMB, HYPERBOLIC.  Compression positive, the strength
++!     envelope is tau^2 = (c + sigma_n tan(phi))^2 - b^2 with
++!     b = c - st tan(phi): asymptotically Mohr-Coulomb, smooth tip at
++!     the tensile strength st.  For a principal pair (tension
++!     positive, larger stress first) with Mohr circle centre m and
++!     radius r, the circle is admissible when r <= d(-m), the distance
++!     from the centre to the envelope:
++!       -m >= m0 = c tan(phi) - st/cos(phi)^2 (hyperbola side):
++!           f = r - sqrt((c cos(phi) - m sin(phi))^2 - b^2)
++!       -m <  m0 (tip side): f = r - (st - m) = s_larger - st
++!     The two pieces meet with continuous gradient.  Flow: hyperbola
++!     side g = sqrt(r^2 + b^2) + m sin(psi); tip side the associated
++!     cap of the cut-off law (patch 0017).  For psi /= phi the flow
++!     direction jumps at the junction m = -m0, so returns can end on
++!     the junction line with both flows active (sets 5-7 below).
++!
++      subroutine llt_hyppair(s1,s3,sp,cp,spsi,coh,st,f,gf,gg,hg)
++!
++!     composite yield value f of the pair (s1 >= s3 expected), its
++!     gradient gf and the flow gradient gg w.r.t. (s1,s3); hg is
++!     the curvature d2g/dr2 (Hessian = hg/4 [[1,-1],[-1,1]])
++!
++      implicit none
++      real*8 s1,s3,sp,cp,spsi,coh,st,f,gf(2),gg(2),hg,b,em0,em,r,u,
++     &     q
++      b=coh-st*sp/cp
++      em0=coh*sp/cp-st/(cp*cp)
++      em=0.5d0*(s1+s3)
++      r=0.5d0*(s1-s3)
++      if(-em.ge.em0) then
++        u=coh*cp-em*sp
++        q=dsqrt(max(u*u-b*b,0.d0))
++        f=r-q
++        gf(1)=0.5d0*(1.d0+u*sp/q)
++        gf(2)=0.5d0*(-1.d0+u*sp/q)
++        call llt_hypflow(r,b,spsi,gg,hg)
++      else
++        f=s1-st
++        gf(1)=1.d0
++        gf(2)=0.d0
++        gg(1)=1.d0
++        gg(2)=0.d0
++        hg=0.d0
++      endif
++      return
++      end
++!
++      subroutine llt_hypflow(r,b,spsi,gg,hg)
++!
++!     hyperbola-side flow gradient of g = sqrt(r^2+b^2) + m sin(psi)
++!     w.r.t. (s1,s3) and its curvature d2g/dr2
++!
++      implicit none
++      real*8 r,b,spsi,gg(2),hg,sg
++      sg=dsqrt(r*r+b*b)
++      gg(1)=0.5d0*(r/sg+spsi)
++      gg(2)=0.5d0*(-r/sg+spsi)
++      hg=b*b/(sg*sg*sg)
++      return
++      end
++!
++      subroutine llt_hypyield(sb,xk,coh,st,f)
++!
++!     exact yield value of a principal stress state (any order)
++!
++      implicit none
++      real*8 sb(3),xk,coh,st,f,sp,cp,gf(2),gg(2),hg,smax,smin
++      sp=(xk-1.d0)/(xk+1.d0)
++      cp=dsqrt(1.d0-sp*sp)
++      smax=max(sb(1),sb(2),sb(3))
++      smin=min(sb(1),sb(2),sb(3))
++      call llt_hyppair(smax,smin,sp,cp,0.d0,coh,st,f,gf,gg,hg)
++      return
++      end
++!
++      subroutine llt_mchyp(sb,xk,xm,coh,st,um2,al,sc,dep3,iok)
++!
++!     Return mapping for the perfectly plastic hyperbolic Mohr
++!     envelope, principal stresses sb(1) >= sb(2) >= sb(3), tension
++!     positive; same interface as llt_mctcut.  Pieces: type 1 the
++!     composite pair (i,j); type 2 the cap sigma_i <= st; type 3 the
++!     junction of pair (i,j), constraint m_ij = -m0 with the
++!     hyperbola flow of the pair.  Active sets, tried in order:
++!       1: 1(1,3)                        face
++!       2: 1(1,3) 1(2,3)                 edge sigma_1 = sigma_2
++!       3: 1(1,3) 1(1,2)                 edge sigma_2 = sigma_3
++!       4: 1(1,3) 1(2,3) 2(3)            tip, hydrostatic st
++!       5: 2(1) 3(1,3)                   junction line
++!       6: 2(1) 3(1,3) 3(1,2)            junction, sigma_2 = sigma_3
++!       7: 2(1) 2(2) 3(1,3) 3(2,3)       junction, sigma_1 = sigma_2
++!     Each set is solved by Newton on (sigma, multipliers) with
++!     backtracking; the first converged set with nonnegative
++!     multipliers, the principal order kept and an admissible stress
++!     is taken.  dep3: consistent tangent (normal block, principal
++!     axes), C = E - E g (f^T E g)^-1 f^T E with
++!     E = (D^-1 + sum dl H_g)^-1.  iok=0: no return (cutback).
++!
++      implicit none
++      integer iok,is,n,i,j,k,p,q,it,ising,ls,nset(7),ityp(4,7),
++     &     ia(4,7),ib(4,7),nu
++      real*8 sb(3),xk,xm,coh,st,um2,al,sc(3),dep3(3,3),sp,cp,spsi,
++     &     d(3,3),dinv(3,3),scl,tolf,x(7),xn(7),res(7),resn(7),
++     &     ajac(7,7),dx(7),f(4),gf(3,4),gg(3,4),hh(3,3,4),rn,rnn,
++     &     step,dlmax,am(3,3),bm(7,7),bw(7,7),em(3,3),eg(3,4),
++     &     fe(4,3),yv(7),w,fall
++      data nset /1,2,2,3,2,3,4/
++      data ityp /1,0,0,0, 1,1,0,0, 1,1,0,0, 1,1,2,0,
++     &     2,3,0,0, 2,3,3,0, 2,2,3,3/
++      data ia /1,0,0,0, 1,2,0,0, 1,1,0,0, 1,2,3,0,
++     &     1,1,0,0, 1,1,1,0, 1,2,1,2/
++      data ib /3,0,0,0, 3,3,0,0, 3,2,0,0, 3,3,0,0,
++     &     0,3,0,0, 0,3,2,0, 0,0,3,3/
++!
++      iok=0
++      sp=(xk-1.d0)/(xk+1.d0)
++      cp=dsqrt(1.d0-sp*sp)
++      spsi=(xm-1.d0)/(xm+1.d0)
++      do i=1,3
++        do j=1,3
++          d(i,j)=al
++          dinv(i,j)=-al/(um2*(um2+3.d0*al))
++        enddo
++        d(i,i)=al+um2
++        dinv(i,i)=dinv(i,i)+1.d0/um2
++      enddo
++      scl=max(dabs(sb(1)),dabs(sb(3)),dabs(coh),1.d0)
++      tolf=1.d-9*scl
++!
++      do is=1,7
++        n=nset(is)
++        nu=3+n
++        do i=1,3
++          x(i)=sb(i)
++        enddo
++        do p=1,n
++          x(3+p)=0.d0
++        enddo
++        call llt_hypres(x,n,ityp(1,is),ia(1,is),ib(1,is),sb,d,sp,cp,
++     &       spsi,coh,st,scl,res,f,gf,gg,hh)
++        rn=0.d0
++        do i=1,nu
++          rn=max(rn,dabs(res(i)))
++        enddo
++        do it=1,60
++          if(rn.le.1.d-13) goto 50
++!         Jacobian w.r.t. (sigma/scl, multipliers):
++!         [I + D sum dl H , D g / scl ; f^T , 0]
++          do i=1,nu
++            do j=1,nu
++              ajac(i,j)=0.d0
++            enddo
++          enddo
++          do i=1,3
++            ajac(i,i)=1.d0
++            do j=1,3
++              do k=1,3
++                do p=1,n
++                  ajac(i,j)=ajac(i,j)+d(i,k)*x(3+p)*hh(k,j,p)
++                enddo
++              enddo
++            enddo
++            do p=1,n
++              do k=1,3
++                ajac(i,3+p)=ajac(i,3+p)+d(i,k)*gg(k,p)/scl
++              enddo
++            enddo
++          enddo
++          do p=1,n
++            do j=1,3
++              ajac(3+p,j)=gf(j,p)
++            enddo
++          enddo
++          do i=1,nu
++            dx(i)=-res(i)
++          enddo
++          call llt_gauss(ajac,dx,nu,ising)
++          if(ising.eq.1) goto 100
++          step=1.d0
++          do ls=1,30
++            do i=1,3
++              xn(i)=x(i)+step*dx(i)*scl
++            enddo
++            do p=1,n
++              xn(3+p)=x(3+p)+step*dx(3+p)
++            enddo
++            call llt_hypres(xn,n,ityp(1,is),ia(1,is),ib(1,is),sb,d,
++     &           sp,cp,spsi,coh,st,scl,resn,f,gf,gg,hh)
++            rnn=0.d0
++            do i=1,nu
++              rnn=max(rnn,dabs(resn(i)))
++            enddo
++            if(rnn.lt.(1.d0-1.d-4*step)*rn) exit
++            step=0.5d0*step
++          enddo
++          do i=1,nu
++            x(i)=xn(i)
++            res(i)=resn(i)
++          enddo
++          rn=rnn
++        enddo
++        if(rn.gt.1.d-11) goto 100
++ 50     continue
++!       acceptance
++        dlmax=0.d0
++        do p=1,n
++          dlmax=max(dlmax,dabs(x(3+p)))
++        enddo
++        do p=1,n
++          if(x(3+p).lt.-1.d-8*dlmax) goto 100
++        enddo
++        do i=1,3
++          sc(i)=x(i)
++        enddo
++        if((sc(1).lt.sc(2)-tolf).or.(sc(2).lt.sc(3)-tolf)) goto 100
++        call llt_hypyield(sc,xk,coh,st,fall)
++        if(fall.gt.tolf) goto 100
++!       consistent tangent at the converged state
++        call llt_hypres(x,n,ityp(1,is),ia(1,is),ib(1,is),sb,d,sp,cp,
++     &       spsi,coh,st,scl,res,f,gf,gg,hh)
++        do i=1,3
++          do j=1,3
++            am(i,j)=dinv(i,j)
++            do p=1,n
++              am(i,j)=am(i,j)+x(3+p)*hh(i,j,p)
++            enddo
++          enddo
++        enddo
++        call llt_inv3(am,em,3,ising)
++        if(ising.eq.1) goto 100
++!       eg = E g (3 x n), fe = f^T E (n x 3), bm = f^T E g (n x n)
++        do i=1,3
++          do p=1,n
++            eg(i,p)=0.d0
++            fe(p,i)=0.d0
++            do k=1,3
++              eg(i,p)=eg(i,p)+em(i,k)*gg(k,p)
++              fe(p,i)=fe(p,i)+gf(k,p)*em(k,i)
++            enddo
++          enddo
++        enddo
++        do p=1,n
++          do q=1,n
++            bm(p,q)=0.d0
++            do k=1,3
++              bm(p,q)=bm(p,q)+gf(k,p)*eg(k,q)
++            enddo
++          enddo
++        enddo
++        do i=1,3
++          do j=1,3
++            dep3(i,j)=em(i,j)
++          enddo
++        enddo
++!       dep3 -= eg bm^-1 fe, column by column of fe
++        do j=1,3
++          do p=1,n
++            do q=1,n
++              bw(p,q)=bm(p,q)
++            enddo
++            yv(p)=fe(p,j)
++          enddo
++          call llt_gauss(bw,yv,n,ising)
++          if(ising.eq.1) goto 100
++          do i=1,3
++            w=0.d0
++            do p=1,n
++              w=w+eg(i,p)*yv(p)
++            enddo
++            dep3(i,j)=dep3(i,j)-w
++          enddo
++        enddo
++        iok=1
++        return
++ 100    continue
++      enddo
++      iok=0
++      return
++      end
++!
++      subroutine llt_hypres(x,n,ityp,ia,ib,sb,d,sp,cp,spsi,coh,st,scl,
++     &     res,f,gf,gg,hh)
++!
++!     residual of an active set at x = (sigma, multipliers):
++!       (sigma - sb + D sum dl g)/scl ;  f_k/scl
++!     with the yield/flow gradients gf, gg and flow Hessians hh
++!     (3 x 3 per active piece) in principal stress components
++!
++      implicit none
++      integer n,ityp(4),ia(4),ib(4),p,i,j,k,ii,jj
++      real*8 x(7),sb(3),d(3,3),sp,cp,spsi,coh,st,scl,res(7),f(4),
++     &     gf(3,4),gg(3,4),hh(3,3,4),fp,gfp(2),ggp(2),hgp,flow(3),
++     &     b,em0
++      b=coh-st*sp/cp
++      em0=coh*sp/cp-st/(cp*cp)
++      do i=1,3
++        flow(i)=0.d0
++      enddo
++      do p=1,n
++        do i=1,3
++          gf(i,p)=0.d0
++          gg(i,p)=0.d0
++          do j=1,3
++            hh(i,j,p)=0.d0
++          enddo
++        enddo
++        ii=ia(p)
++        jj=ib(p)
++        if(ityp(p).eq.2) then
++!         cap sigma_ii <= st, associated
++          f(p)=x(ii)-st
++          gf(ii,p)=1.d0
++          gg(ii,p)=1.d0
++        else
++          if(ityp(p).eq.1) then
++            call llt_hyppair(x(ii),x(jj),sp,cp,spsi,coh,st,fp,gfp,
++     &           ggp,hgp)
++          else
++!           junction m_ij = -m0 with the hyperbola-side flow
++            fp=0.5d0*(x(ii)+x(jj))+em0
++            gfp(1)=0.5d0
++            gfp(2)=0.5d0
++            call llt_hypflow(0.5d0*(x(ii)-x(jj)),b,spsi,ggp,hgp)
++          endif
++          f(p)=fp
++          gf(ii,p)=gfp(1)
++          gf(jj,p)=gfp(2)
++          gg(ii,p)=ggp(1)
++          gg(jj,p)=ggp(2)
++          hh(ii,ii,p)=hgp/4.d0
++          hh(jj,jj,p)=hgp/4.d0
++          hh(ii,jj,p)=-hgp/4.d0
++          hh(jj,ii,p)=-hgp/4.d0
++        endif
++        do i=1,3
++          flow(i)=flow(i)+x(3+p)*gg(i,p)
++        enddo
++      enddo
++      do i=1,3
++        res(i)=x(i)-sb(i)
++        do k=1,3
++          res(i)=res(i)+d(i,k)*flow(k)
++        enddo
++        res(i)=res(i)/scl
++      enddo
++      do p=1,n
++        res(3+p)=f(p)/scl
++      enddo
++      return
++      end
++!
++      subroutine llt_gauss(a,b,n,ising)
++!
++!     solves a x = b (n <= 7, leading dimension 7) in place by
++!     Gaussian elimination with partial pivoting; ising=1 for a
++!     (numerically) singular matrix
++!
++      implicit none
++      integer n,ising,i,j,k,piv
++      real*8 a(7,7),b(n),t,amax
++      ising=0
++      amax=0.d0
++      do i=1,n
++        do j=1,n
++          amax=max(amax,dabs(a(i,j)))
++        enddo
++      enddo
++      do k=1,n
++        piv=k
++        do i=k+1,n
++          if(dabs(a(i,k)).gt.dabs(a(piv,k))) piv=i
++        enddo
++        if(dabs(a(piv,k)).le.1.d-14*amax) then
++          ising=1
++          return
++        endif
++        if(piv.ne.k) then
++          do j=1,n
++            t=a(k,j)
++            a(k,j)=a(piv,j)
++            a(piv,j)=t
++          enddo
++          t=b(k)
++          b(k)=b(piv)
++          b(piv)=t
++        endif
++        do i=k+1,n
++          t=a(i,k)/a(k,k)
++          do j=k,n
++            a(i,j)=a(i,j)-t*a(k,j)
++          enddo
++          b(i)=b(i)-t*b(k)
++        enddo
++      enddo
++      do k=n,1,-1
++        t=b(k)
++        do j=k+1,n
++          t=t-a(k,j)*b(j)
++        enddo
++        b(k)=t/a(k,k)
++      enddo
++      return
++      end
+diff --git a/src/mohrcoulombs.f b/src/mohrcoulombs.f
+--- a/src/mohrcoulombs.f
++++ b/src/mohrcoulombs.f
+@@ -30,7 +30,7 @@
+ !     
+       integer nelcon(2,*),nmat,ntmat,ntmat_,istep,istat,ier,
+      &     n,key,i,iperturb(*),iend,ncmat_,irstrt(*),iline,ipol,inl,
+-     &     ipoinp(2,*),inp(3,*),ipoinpc(0:*),iplas,nstate_
++     &     ipoinp(2,*),inp(3,*),ipoinpc(0:*),iplas,nstate_,ihyp
+ !     
+       real*8 elcon(0:ncmat_,ntmat_,*),conversion
+ !     
+@@ -58,14 +58,22 @@
+         return
+       endif
+ !     
++!     HYPERBOLIC (issue 022): hyperbolic Mohr envelope with the
++!     tensile strength of the cut-off law, flag stored in elcon(5)
++!
++      ihyp=0
+       do i=2,n
+-        write(*,*) 
+-     &       '*WARNING reading *MOHR COULOMB:'
+-        write(*,*) '         parameter not recognized:'
+-        write(*,*) '         ',
+-     &       textpart(i)(1:index(textpart(i),' ')-1)
+-        call inputwarning(inpc,ipoinpc,iline,
+-     &       "MOHR COULOMB%")
++        if(textpart(i)(1:10).eq.'HYPERBOLIC') then
++          ihyp=1
++        else
++          write(*,*) 
++     &         '*WARNING reading *MOHR COULOMB:'
++          write(*,*) '         parameter not recognized:'
++          write(*,*) '         ',
++     &         textpart(i)(1:index(textpart(i),' ')-1)
++          call inputwarning(inpc,ipoinpc,iline,
++     &         "MOHR COULOMB%")
++        endif
+       enddo
+ !     
+       nelcon(1,nmat)=-53
+@@ -117,6 +125,7 @@
+      &       (1.d0-dsin(elcon(3,ntmat,nmat)))
+         elcon(4,ntmat,nmat)=(1.d0+dsin(elcon(4,ntmat,nmat)))/
+      &       (1.d0-dsin(elcon(4,ntmat,nmat)))
++        elcon(5,ntmat,nmat)=dble(ihyp)
+ !        
+         read(textpart(3)(1:20),'(f20.0)',iostat=istat) 
+      &       elcon(0,ntmat,nmat)
+-- 
+2.43.0
+

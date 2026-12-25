@@ -1,0 +1,38 @@
+From 679f781bc9c5cb934790f33e8fc6beea2035088f Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Wed, 25 Nov 2026 09:21:56 -0700
+Subject: [PATCH] Orient arc intersections by the last accepted displacement
+ increment
+
+The local predictor alone can accept a backward correction near a sharp arch turn. Select against the accepted displacement increment and request a cutback when both intersections point backward. Ordinary static steps are unchanged.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/riks.h | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/riks.h b/src/riks.h
+index 2a38d76..869ac9a 100644
+--- a/src/riks.h
++++ b/src/riks.h
+@@ -114,10 +114,15 @@ static double riks_correct(Riks *r,double *correction){
+     r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
+   }
+   root=sqrt(fmax(0.,disc));z1=-projection+root;z2=-projection-root;
++  norm2=riks_dot(r,r->previous,r->previous);
+   for(i=0;i<r->n;i++){
+     double base=r->increment[i]+correction[i],unit=r->direction[i]/norm;
+-    angle1+=r->weight[i]*(base+z1*unit)*r->predictor[i];
+-    angle2+=r->weight[i]*(base+z2*unit)*r->predictor[i];
++    double orientation=norm2>0.?r->previous[i]:r->predictor[i];
++    angle1+=r->weight[i]*(base+z1*unit)*orientation;
++    angle2+=r->weight[i]*(base+z2*unit)*orientation;
++  }
++  if(fmax(angle1,angle2)<=0.){
++    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
+   }
+   z=angle1>=angle2?z1:z2;dlambda=z/norm;
+   if(!isfinite(dlambda)){
+-- 
+2.43.0
+

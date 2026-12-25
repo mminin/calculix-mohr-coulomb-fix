@@ -1,0 +1,873 @@
+From bede9384c9e8d266bdf45a3c7dc1bb62ed6ee386 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Wed, 25 Nov 2026 10:31:49 -0700
+Subject: [PATCH] Integrate criterion-based C3D8 erosion in explicit dynamics
+
+Add PEEQ and principal-strain criteria, an early Jacobian guard, retained lumped-mass and force updates, zero-mass DOF retirement, persistent deletion metadata, and activity output. Reject unsupported analysis modes. Handle an empty active-element range after complete deletion.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/Makefile.inc       |   2 +
+ src/allocation.f       |  12 ++
+ src/calinput.f         |  19 +++
+ src/elementcpuload.c   |   4 +
+ src/elementdeletions.f | 141 +++++++++++++++++
+ src/erosion.c          | 347 +++++++++++++++++++++++++++++++++++++++++
+ src/erosion.h          |  38 +++++
+ src/nonlingeo.c        |  91 ++++++++++-
+ src/readinput.c        |   3 +
+ src/results.c          |   3 +
+ 10 files changed, 659 insertions(+), 1 deletion(-)
+ create mode 100644 src/elementdeletions.f
+ create mode 100644 src/erosion.c
+ create mode 100644 src/erosion.h
+
+diff --git a/src/Makefile.inc b/src/Makefile.inc
+index 47fc9e5..e0e39e2 100644
+--- a/src/Makefile.inc
++++ b/src/Makefile.inc
+@@ -290,6 +290,7 @@ electricalconductivitys.f \
+ electromagneticss.f \
+ elementpernode.f \
+ elementpernodef.f \
++elementdeletions.f \
+ elements.f \
+ elemperdesi.f \
+ elemperorien.f \
+@@ -1071,6 +1072,7 @@ multimortar.c \
+ multi_rect.c \
+ multi_rectv.c \
+ multi_scal.c \
++erosion.c \
+ nonlingeo.c \
+ objectivemain_se.c \
+ packagingmain.c \
+diff --git a/src/allocation.f b/src/allocation.f
+index 5966e5e..64f2d2d 100644
+--- a/src/allocation.f
++++ b/src/allocation.f
+@@ -39,6 +39,7 @@
+ !     
+       implicit none
+ !     
++      logical erosionallocated
+       logical igen,lin,frequency,cyclicsymmetry,composite,
+      &     tabular,massflow,beamgeneralsection,johnsoncook
+ !     
+@@ -81,6 +82,7 @@
+ !     mi(2): # of dofs per node
+ !     mi(3): # of layers in the elements
+ !     
++      erosionallocated=.false.
+       icfd=-1
+ !     
+       ier=0
+@@ -842,6 +844,16 @@ c          endif
+         mi(2)=max(mi(2),5)
+         call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
+      &       ipoinp,inp,ipoinpc)
++      elseif(textpart(1)(1:16).eq.'*ELEMENTDELETION') then
++        if(.not.erosionallocated) then
++          nprop_=nprop_+16*ne_
++          erosionallocated=.true.
++        endif
++        do
++          call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
++     &      ipoinp,inp,ipoinpc)
++          if((istat.lt.0).or.(key.eq.1)) exit
++        enddo
+       elseif((textpart(1)(1:8).eq.'*ELEMENT').and.
+      &       (textpart(1)(1:14).ne.'*ELEMENTOUTPUT')) then
+         ielset=0
+diff --git a/src/calinput.f b/src/calinput.f
+index b422579..bf8506d 100644
+--- a/src/calinput.f
++++ b/src/calinput.f
+@@ -633,6 +633,11 @@ c
+      &       isolver,istep,istat,n,tinc,tper,tmin,tmax,idrct,
+      &       ithermal,iline,ipol,inl,ipoinp,inp,alpha,mei,fei,
+      &       ipoinpc,ctrl,ttime,ier)
++!     
++      elseif(textpart(1)(1:16).eq.'*ELEMENTDELETION') then
++        call elementdeletions(inpc,textpart,set,istartset,
++     &    iendset,ialset,nset,lakon,ielprop,nprop,nprop_,prop,
++     &    istep,istat,n,iline,ipol,inl,ipoinp,inp,ipoinpc,ier)
+ !     
+       elseif((textpart(1)(1:8).eq.'*ELEMENT').and.
+      &       (textpart(1)(1:14).ne.'*ELEMENTOUTPUT')) then
+@@ -1713,6 +1718,20 @@ c     &       lakon,ne,nload,sideload,ipkon,kon,nelemload,ier)
+ c      write(*,*)
+ c      write(*,*) 'STEP ',istep
+ c      write(*,*)
++!     Reject unsupported procedures before the linear/nonlinear dispatch.
++      if(nprop.gt.0) then
++        do i=1,ne
++          if(ielprop(i).lt.0) cycle
++          if(prop(ielprop(i)+1).ne.-9008.d0) cycle
++          if((nmethod.ne.4).or.(iexpl.le.1).or.
++     &       (idrct.ne.1)) then
++            write(*,*) '*ERROR: ELEMENT DELETION requires',
++     &        ' a direct explicit dynamic step'
++            call exit(201)
++          endif
++        enddo
++      endif
++!     
+       if(nmethod.eq.-1) then
+         write(*,*) 'Visco analysis was selected'
+       elseif(nmethod.eq.0) then
+diff --git a/src/elementcpuload.c b/src/elementcpuload.c
+index 22bfec5..92b0728 100644
+--- a/src/elementcpuload.c
++++ b/src/elementcpuload.c
+@@ -42,6 +42,10 @@ void elementcpuload(ITG *neapar,ITG *nebpar,ITG *ne,ITG *ipkon,ITG *num_cpus){
+ 	    nepar++;
+ 	}
+     }
++    if(nepar==0&&*num_cpus>0){
++      *num_cpus=1;neapar[0]=0;nebpar[0]=-1;
++      SFREE(ipar);return;
++    }
+     if(nepar<*num_cpus) *num_cpus=nepar;
+ 
+     /* dividing the element number range into num_cpus equal numbers of 
+diff --git a/src/elementdeletions.f b/src/elementdeletions.f
+new file mode 100644
+index 0000000..5878a82
+--- /dev/null
++++ b/src/elementdeletions.f
+@@ -0,0 +1,141 @@
++!     Criterion-based C3D8 deletion properties, GPL-2.0-or-later.
++      subroutine elementdeletions(inpc,textpart,set,istartset,
++     &  iendset,ialset,nset,lakon,ielprop,nprop,nprop_,prop,
++     &  istep,istat,n,iline,ipol,inl,ipoinp,inp,ipoinpc,ier)
++      implicit none
++      character*1 inpc(*)
++      character*8 lakon(*)
++      character*81 set(*),elset
++      character*132 textpart(16)
++      integer istartset(*),iendset(*),ialset(*),nset,ielprop(*),
++     &  nprop,nprop_,istep,istat,n,iline,ipol,inl,ipoinp(2,*),
++     &  inp(3,*),ipoinpc(0:*),ier,kind,i,j,k,ipos,iset,key
++      real*8 prop(*),limit,fraction,jacobian
++      if(istep.gt.0) then
++        write(*,*) '*ERROR: ELEMENT DELETION belongs before steps'
++        ier=1
++        return
++      endif
++      elset=' '
++      kind=1
++      do i=2,n
++        if(textpart(i)(1:6).eq.'ELSET=') then
++          elset=textpart(i)(7:86)
++          ipos=index(elset,' ')
++          elset(ipos:ipos)='E'
++        elseif(textpart(i).eq.'CRITERION=PEEQ') then
++          kind=1
++        elseif(textpart(i).eq.'CRITERION=MAXPRINCIPALSTRAIN') then
++          kind=2
++        elseif(textpart(i).eq.'CRITERION=JACOBIAN') then
++          kind=3
++        else
++          write(*,*) '*ERROR: unknown ELEMENT DELETION parameter'
++          ier=1
++          return
++        endif
++      enddo
++      iset=0
++      do i=1,nset
++        if(set(i).eq.elset) iset=i
++      enddo
++      if(iset.eq.0) then
++        write(*,*) '*ERROR: ELEMENT DELETION requires a valid ELSET'
++        ier=1
++        return
++      endif
++      call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
++     &  ipoinp,inp,ipoinpc)
++      if((istat.lt.0).or.(key.eq.1)) then
++        write(*,*) '*ERROR: ELEMENT DELETION data are required'
++        ier=1
++        return
++      endif
++      read(textpart(1),'(f20.0)',iostat=istat) limit
++      if(istat.ne.0) goto 900
++      fraction=1.d0
++      jacobian=0.d0
++      if(textpart(2).ne.' ') then
++        read(textpart(2),'(f20.0)',iostat=istat) fraction
++        if(istat.ne.0) goto 900
++      endif
++      if(textpart(3).ne.' ') then
++        read(textpart(3),'(f20.0)',iostat=istat) jacobian
++        if(istat.ne.0) goto 900
++      endif
++      if(.not.(limit.gt.0.d0)) goto 900
++      if(.not.((fraction.gt.0.d0).and.(fraction.le.1.d0)))
++     &  goto 900
++      if(.not.((jacobian.ge.0.d0).and.(jacobian.lt.1.d0)))
++     &  goto 900
++      if((kind.eq.3).and.(limit.ge.1.d0)) goto 900
++      do j=istartset(iset),iendset(iset)
++        if(ialset(j).gt.0) then
++          call erosionproperty(ialset(j),lakon,ielprop,nprop,
++     &      nprop_,prop,kind,limit,fraction,jacobian,ier)
++          if(ier.ne.0) return
++        else
++          k=ialset(j-2)
++          do
++            k=k-ialset(j)
++            if(k.ge.ialset(j-1)) exit
++            call erosionproperty(k,lakon,ielprop,nprop,
++     &        nprop_,prop,kind,limit,fraction,jacobian,ier)
++            if(ier.ne.0) return
++          enddo
++        endif
++      enddo
++      call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
++     &  ipoinp,inp,ipoinpc)
++      if((istat.ge.0).and.(key.ne.1)) then
++        write(*,*) '*ERROR: ELEMENT DELETION takes one data line'
++        ier=1
++      endif
++      return
++ 900  write(*,*) '*ERROR: invalid ELEMENT DELETION threshold/fraction'
++      ier=1
++      return
++      end
++
++      subroutine erosionproperty(element,lakon,ielprop,nprop,
++     &  nprop_,prop,kind,limit,fraction,jacobian,ier)
++      implicit none
++      integer element,ielprop(*),nprop,nprop_,kind,ier,i
++      character*8 lakon(*)
++      real*8 prop(*),limit,fraction,jacobian
++      if(lakon(element).ne.'C3D8    ') then
++        write(*,*) '*ERROR: ELEMENT DELETION currently requires C3D8'
++        ier=1
++        return
++      endif
++      if(ielprop(element).ge.0) then
++        write(*,*) '*ERROR: conflicting/duplicate element properties'
++        ier=1
++        return
++      endif
++      if(nprop+16.gt.nprop_) then
++        write(*,*) '*ERROR: insufficient deletion property allocation'
++        ier=1
++        return
++      endif
++      ielprop(element)=nprop
++      do i=1,16
++        prop(nprop+i)=0.d0
++      enddo
++      prop(nprop+1)=-9008.d0
++      prop(nprop+2)=kind
++      prop(nprop+3)=limit
++      prop(nprop+4)=fraction
++      prop(nprop+5)=jacobian
++      nprop=nprop+16
++      return
++      end
++
++      subroutine writeerosion(istep,iinc,time,element,mass,p,kinetic)
++      implicit none
++      integer istep,iinc,element
++      real*8 time,mass,p(3),kinetic
++      write(5,'(a,2(1x,i8),1x,es22.14,1x,i10,5(1x,es22.14))')
++     &  '# EROSION',istep,iinc,time,element,mass,p(1),p(2),p(3),kinetic
++      return
++      end
+diff --git a/src/erosion.c b/src/erosion.c
+new file mode 100644
+index 0000000..a2828d8
+--- /dev/null
++++ b/src/erosion.c
+@@ -0,0 +1,347 @@
++/* Explicit C3D8 element deletion, GPL-2.0-or-later. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include "CalculiX.h"
++#include "erosion.h"
++
++static Erosion *current_erosion=NULL;
++static char previous_ledger[256]="";
++static const double vertex[8][3]={{-1,-1,-1},{1,-1,-1},{1,1,-1},{-1,1,-1},
++                                {-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1}};
++static void erosion_error(const char *message){
++  fprintf(stderr,"\n *ERROR in ELEMENT DELETION: %s\n",message);exit(201);
++}
++static void *erosion_array(size_t n,size_t size){
++  void *p=calloc(n,size);
++  if(p==NULL) erosion_error("cannot allocate deletion bookkeeping");
++  return p;
++}
++static double *properties(Erosion *e,ITG element){
++  ITG index;
++  if(!e->m.ielprop||!e->m.prop) return NULL;
++  index=e->m.ielprop[element];
++  if(index<0||e->m.prop[index]!=-9008.) return NULL;
++  return &e->m.prop[index];
++}
++static double determinant(const double a[3][3]){
++  return a[0][0]*(a[1][1]*a[2][2]-a[1][2]*a[2][1])
++        -a[0][1]*(a[1][0]*a[2][2]-a[1][2]*a[2][0])
++        +a[0][2]*(a[1][0]*a[2][1]-a[1][1]*a[2][0]);
++}
++static double geometry(Erosion *e,ITG element,const double *u,ITG point,
++                        double N[8],double gradient[8][3]){
++  ITG a,i,j,k,node;double J[3][3]={{0.}},inverse[3][3],dN[8][3],det;
++  double q[3]={vertex[point][0]/sqrt(3.),vertex[point][1]/sqrt(3.),vertex[point][2]/sqrt(3.)};
++  for(a=0;a<8;a++){
++    node=e->m.kon[e->offset[element]+a]-1;
++    if(node<0||node>=e->m.nk) erosion_error("invalid C3D8 connectivity");
++    N[a]=.125;
++    for(j=0;j<3;j++) N[a]*=1.+vertex[a][j]*q[j];
++    for(j=0;j<3;j++){
++      dN[a][j]=.125*vertex[a][j];
++      for(k=0;k<3;k++) if(k!=j) dN[a][j]*=1.+vertex[a][k]*q[k];
++      for(i=0;i<3;i++){
++        double x=e->m.co[3*node+i]+(u?u[e->m.mt*node+i+1]:0.);
++        if(!isfinite(x)) erosion_error("nonfinite nodal position");
++        J[i][j]+=x*dN[a][j];
++      }
++    }
++  }
++  det=determinant(J);
++  if(gradient){
++    if(!isfinite(det)||det<=0.) erosion_error("invalid reference C3D8 Jacobian");
++    for(i=0;i<3;i++) for(j=0;j<3;j++)
++      inverse[i][j]=(J[(j+1)%3][(i+1)%3]*J[(j+2)%3][(i+2)%3]
++                    -J[(j+1)%3][(i+2)%3]*J[(j+2)%3][(i+1)%3])/det;
++    for(a=0;a<8;a++) for(i=0;i<3;i++){
++      gradient[a][i]=0.;
++      for(j=0;j<3;j++) gradient[a][i]+=dN[a][j]*inverse[j][i];
++    }
++  }
++  return det;
++}
++static double maximum_eigenvalue(double a[3][3]){
++  ITG iteration,p=0,q=1,i;double largest,scale=0.;
++  for(i=0;i<3;i++) scale+=fabs(a[i][i]);
++  for(iteration=0;iteration<32;iteration++){
++    largest=fabs(a[0][1]);p=0;q=1;
++    if(fabs(a[0][2])>largest){largest=fabs(a[0][2]);p=0;q=2;}
++    if(fabs(a[1][2])>largest){largest=fabs(a[1][2]);p=1;q=2;}
++    if(largest<=1.e-14*fmax(scale,1.e-30)) break;
++    {
++      double angle=.5*atan2(2.*a[p][q],a[q][q]-a[p][p]);
++      double c=cos(angle),s=sin(angle),app=a[p][p],aqq=a[q][q],apq=a[p][q];
++      a[p][p]=c*c*app-2.*c*s*apq+s*s*aqq;
++      a[q][q]=s*s*app+2.*c*s*apq+c*c*aqq;a[p][q]=a[q][p]=0.;
++      for(i=0;i<3;i++) if(i!=p&&i!=q){
++        double aip=a[i][p],aiq=a[i][q];
++        a[i][p]=a[p][i]=c*aip-s*aiq;
++        a[i][q]=a[q][i]=s*aip+c*aiq;
++      }
++    }
++  }
++  return fmax(a[0][0],fmax(a[1][1],a[2][2]));
++}
++static double principal_strain(Erosion *e,ITG element,const double *u,ITG point){
++  ITG a,i,j,k,node;double N[8],grad[8][3],L[3][3]={{0.}},strain[3][3];
++  geometry(e,element,NULL,point,N,grad);
++  for(a=0;a<8;a++){
++    node=e->m.kon[e->offset[element]+a]-1;
++    for(i=0;i<3;i++) for(j=0;j<3;j++) L[i][j]+=u[e->m.mt*node+i+1]*grad[a][j];
++  }
++  for(i=0;i<3;i++) for(j=0;j<3;j++){
++    strain[i][j]=.5*(L[i][j]+L[j][i]);
++    if(e->m.large) for(k=0;k<3;k++) strain[i][j]+=.5*L[k][i]*L[k][j];
++  }
++  return maximum_eigenvalue(strain);
++}
++static void mark(Erosion *e,ITG element,ITG reason,double value){
++  double *p=properties(e,element);
++  if(e->m.ipkon[element]<0) return;
++  e->m.ipkon[element]=-2-e->m.ipkon[element];
++  if(p){p[5]=1.;p[6]=e->time;p[7]=e->step;p[8]=e->inc;p[14]=reason;p[15]=value;}
++}
++void erosion_prepare(Erosion *e,const ErosionMesh *m,const char *job){
++  ITG element,a,point,node,i,imat,count=0;double N[8],diag[8],total,sum,density;
++  memset(e,0,sizeof(*e));e->m=*m;
++  for(element=0;element<m->ne;element++) if(properties(e,element)) count++;
++  if(!count) return;
++  if(m->nmethod!=4||m->iexpl<=1) erosion_error("use a direct explicit dynamic step");
++  if(m->thermal||m->nmpc||m->ntie||m->ntrans||m->mscale>0||m->nener||m->ndamp)
++    erosion_error("this path requires isothermal C3D8, no MPC/contact/transformation, mass scaling, damping or ENERGY output");
++  e->enabled=1;
++  e->was_active=erosion_array(m->ne,sizeof(ITG));e->offset=erosion_array(m->ne,sizeof(ITG));
++  e->element_mass=erosion_array((size_t)8*m->ne,sizeof(double));
++  e->nodal_mass=erosion_array(m->nk,sizeof(double));e->original_mass=erosion_array(m->nk,sizeof(double));
++  for(element=0;element<m->ne;element++){
++    double *p=properties(e,element);
++    if(m->ipkon[element]==-1){e->offset[element]=-1;continue;}
++    if(memcmp(&m->lakon[8*element],"C3D8    ",8)!=0)
++      erosion_error("all structural elements must be full-integration C3D8");
++    e->offset[element]=m->ipkon[element]>=0?m->ipkon[element]:-2-m->ipkon[element];
++    e->was_active[element]=m->ipkon[element]>=0;
++    if(p){
++      if(!isfinite(p[2])||p[2]<=0.||!isfinite(p[3])||p[3]<=0.||p[3]>1.||
++         !isfinite(p[4])||p[4]<0.||p[4]>=1.) erosion_error("invalid deletion properties");
++      if(p[5]!=0.&&e->was_active[element]) erosion_error("an eroded element cannot be reactivated");
++      imat=m->ielmat[m->matstride*element]-1;
++      if(imat<0) erosion_error("missing material assignment");
++      if((ITG)p[1]==1&&(m->nstate<1||(m->nelcon[2*imat]!=-53&&
++         m->nelcon[2*imat]!=-51&&m->nelcon[2*imat]!=-54)))
++        erosion_error("PEEQ requires built-in Mohr-Coulomb or plasticity");
++    }
++    imat=m->ielmat[m->matstride*element]-1;
++    if(imat<0||m->nrhcon[imat]!=1) erosion_error("one constant density per material is required");
++    density=m->rhcon[2*m->ntmat*imat+1];
++    if(!isfinite(density)||density<=0.) erosion_error("density must be finite and positive");
++    memset(diag,0,sizeof(diag));total=0.;sum=0.;
++    for(point=0;point<8;point++){
++      double jac=geometry(e,element,NULL,point,N,NULL);
++      if(!isfinite(jac)||jac<=0.) erosion_error("initial C3D8 Jacobian must be positive");
++      total+=density*jac;
++      for(a=0;a<8;a++) diag[a]+=density*jac*N[a]*N[a];
++    }
++    for(a=0;a<8;a++) sum+=diag[a];
++    for(a=0;a<8;a++){
++      double mass=diag[a]*total/sum;
++      e->element_mass[8*element+a]=mass;
++      node=m->kon[e->offset[element]+a]-1;
++      if(node<0||node>=m->nk) erosion_error("invalid element connectivity");
++      if(e->was_active[element]) e->nodal_mass[node]+=mass;
++    }
++  }
++  memcpy(e->original_mass,e->nodal_mass,(size_t)m->nk*sizeof(double));
++  memcpy(e->job,job,132);e->job[132]='\0';
++  for(i=131;i>=0;i--) if(e->job[i]==' '||e->job[i]=='\0') e->job[i]='\0';else break;
++  {
++    char filename[256];snprintf(filename,sizeof(filename),"%s.erosion",e->job);
++    ITG append=strcmp(previous_ledger,filename)==0;
++    e->ledger=fopen(filename,append?"ab":"wb");
++    strcpy(previous_ledger,filename);
++    if(!e->ledger) erosion_error("cannot open deletion ledger");
++    fprintf(e->ledger,"# D step increment time element mass px py pz kinetic_energy\n");
++    fprintf(e->ledger,"# S step increment time active_elements mass px py pz kinetic_energy\n");
++    if(!append) for(element=0;element<m->ne;element++){
++      double *p=properties(e,element);
++      if(p&&p[5]!=0.) fprintf(e->ledger,"H %.0f %.0f %.17g %" ITGFORMAT " %.17g %.17g %.17g %.17g %.17g\n",
++                              p[7],p[8],p[6],element+1,p[9],p[10],p[11],p[12],p[13]);
++    }
++  }
++  current_erosion=e;
++}
++void erosion_check_mass(Erosion *e,const double *diagonal){
++  ITG node,dof,index;
++  if(!e->enabled) return;
++  for(node=0;node<e->m.nk;node++) for(dof=1;dof<=3;dof++){
++    index=e->m.nactdof[e->m.mt*node+dof]-1;
++    if(index>=0&&fabs(diagonal[index]-e->nodal_mass[node])>
++       1.e-10*fmax(e->nodal_mass[node],1.e-30))
++      erosion_error("deletion mass does not match the actual lumped solver mass");
++  }
++}
++void erosion_arm(Erosion *e,ITG armed,ITG step,ITG inc,double time){
++  if(!e->enabled) return;
++  e->armed=armed;e->step=step;e->inc=inc;e->time=time;
++}
++void erosion_trial_guard(const double *u){
++  Erosion *e=current_erosion;ITG element,point;
++  if(!e||!e->armed) return;
++  for(element=0;element<e->m.ne;element++){
++    double *p=properties(e,element),minimum=1.e300,N[8],limit;
++    if(!p||e->m.ipkon[element]<0) continue;
++    limit=(ITG)p[1]==3?p[2]:p[4];
++    if(limit<=0.) continue;
++    for(point=0;point<8;point++){
++      double ref=geometry(e,element,NULL,point,N,NULL);
++      double ratio=geometry(e,element,u,point,N,NULL)/ref;
++      if(!isfinite(ratio)) erosion_error("nonfinite trial Jacobian");
++      if(ratio<minimum) minimum=ratio;
++    }
++    if(minimum<=limit) mark(e,element,2,minimum);
++  }
++}
++ITG erosion_accept(Erosion *e,double *diagonal,const double *u,const double *state,double *velocity){
++  ITG element,point,failed,a,node,dof,index,changed=0;double value,maximum;
++  if(!e->enabled) return 0;
++  for(element=0;element<e->m.ne;element++){
++    double *p=properties(e,element);
++    if(p&&e->m.ipkon[element]>=0&&(ITG)p[1]!=3){
++      failed=0;maximum=-1.e300;
++      for(point=0;point<8;point++){
++        value=(ITG)p[1]==1?state[e->m.nstate*(e->m.mint*element+point)]:principal_strain(e,element,u,point);
++        if(!isfinite(value)) erosion_error("nonfinite accepted failure measure");
++        if(value>maximum) maximum=value;
++        if(value>p[2]) failed++;
++      }
++      if((double)failed>=8.*p[3]) mark(e,element,1,maximum);
++    }
++    if(e->was_active[element]&&e->m.ipkon[element]<0){
++      double removed=0.,momentum[3]={0.},kinetic=0.;
++      for(a=0;a<8;a++){
++        double mass=e->element_mass[8*element+a];
++        node=e->m.kon[e->offset[element]+a]-1;removed+=mass;
++        for(dof=1;dof<=3;dof++){
++          double v=velocity[e->m.mt*node+dof];
++          momentum[dof-1]+=mass*v;kinetic+=.5*mass*v*v;
++        }
++        e->nodal_mass[node]-=mass;
++        if(e->nodal_mass[node]<-1.e-12*e->original_mass[node]) erosion_error("negative retained nodal mass");
++        if(e->nodal_mass[node]<=1.e-12*e->original_mass[node]) e->nodal_mass[node]=0.;
++      }
++      if(p){p[9]=removed;p[10]=momentum[0];p[11]=momentum[1];p[12]=momentum[2];p[13]=kinetic;}
++      fprintf(e->ledger,"D %" ITGFORMAT " %" ITGFORMAT " %.17g %" ITGFORMAT " %.17g %.17g %.17g %.17g %.17g\n",
++              e->step,e->inc,e->time,element+1,removed,momentum[0],momentum[1],momentum[2],kinetic);
++      if(e->m.event){
++        ITG id=element+1;
++        e->m.event(&e->step,&e->inc,&e->time,&id,&removed,momentum,&kinetic);
++      }
++      e->was_active[element]=0;changed++;
++    }
++  }
++  if(changed) for(node=0;node<e->m.nk;node++) for(dof=1;dof<=3;dof++){
++    index=e->m.nactdof[e->m.mt*node+dof]-1;
++    if(index>=0) diagonal[index]=e->nodal_mass[node]>0.?e->nodal_mass[node]:1.;
++  }
++  e->changed=changed;
++  return changed;
++}
++void erosion_mask(Erosion *e,double *correction,double *velocity,double *acceleration){
++  ITG node,dof,index;
++  if(!e->enabled) return;
++  for(node=0;node<e->m.nk;node++) if(e->nodal_mass[node]==0.) for(dof=1;dof<=3;dof++){
++    index=e->m.nactdof[e->m.mt*node+dof]-1;
++    if(index>=0&&correction) correction[index]=0.;
++    velocity[e->m.mt*node+dof]=0.;acceleration[e->m.mt*node+dof]=0.;
++  }
++}
++void erosion_acceleration(Erosion *e,const double *diagonal,const double *force,const double *external,
++                          double *velocity,double *acceleration){
++  ITG node,dof,index;
++  if(!e->enabled) return;
++  for(node=0;node<e->m.nk;node++) for(dof=1;dof<=3;dof++){
++    index=e->m.nactdof[e->m.mt*node+dof]-1;
++    if(index>=0&&e->nodal_mass[node]>0.) acceleration[e->m.mt*node+dof]=(external[index]-force[index])/diagonal[index];
++  }
++  erosion_mask(e,NULL,velocity,acceleration);
++}
++static void erosion_frd(Erosion *e,const double *u,const double *velocity){
++  ITG element,a,node,j,valid=0,nout,zero=0,mode=-1,noddiam=-1,method=4;
++  double one=1.,pi=acos(-1.);char description[13]="EROSION     ";
++  const char *scalar[6]={"STATUS","DELTIME","DELSTEP","DELINC","FAILVAL","FAILCODE"};
++  const ITG slot[5]={6,7,8,15,14};
++  for(element=0;element<e->m.ne;element++) if(e->offset[element]>=0) valid++;
++  nout=8*valid;
++  if(!e->frd){
++    char filename[256];
++    snprintf(filename,sizeof(filename),"%s.erosion.s%" ITGFORMAT ".frd",e->job,e->step);
++    e->frd=fopen(filename,"wb");
++    if(!e->frd) erosion_error("cannot open activity FRD history");
++    fprintf(e->frd,"    1C\n    1UPGM               CalculiX element activity\n");
++    fprintf(e->frd,"    2C                  %12" ITGFORMAT "%38d\n",nout,1);
++    for(element=0;element<e->m.ne;element++) if(e->offset[element]>=0) for(a=0;a<8;a++){
++      node=e->m.kon[e->offset[element]+a]-1;
++      fprintf(e->frd," -1%10" ITGFORMAT "%12.5E%12.5E%12.5E\n",8*element+a+1,
++              e->m.co[3*node],e->m.co[3*node+1],e->m.co[3*node+2]);
++    }
++    fprintf(e->frd," -3\n    3C                  %12" ITGFORMAT "%38d\n",valid,1);
++    for(element=0;element<e->m.ne;element++) if(e->offset[element]>=0){
++      fprintf(e->frd," -1%10" ITGFORMAT "    1    0    1\n -2",element+1);
++      for(a=0;a<8;a++) fprintf(e->frd,"%10" ITGFORMAT,8*element+a+1);
++      fprintf(e->frd,"\n");
++    }
++    fprintf(e->frd," -3\n");
++  }
++  e->frd_frames++;
++  for(j=0;j<8;j++){
++    frdheader(&e->frd_counter,&one,&e->time,&pi,&noddiam,NULL,&zero,&mode,
++              &nout,description,&e->frd_frames,&method,e->frd,"asc",&e->step,&e->inc);
++    if(j<2){
++      fprintf(e->frd," -4  %-8s    4    1\n",j==0?"DISP":"VELO");
++      fprintf(e->frd," -5  D1          1    2    1    0\n -5  D2          1    2    2    0\n -5  D3          1    2    3    0\n -5  ALL         1    2    0    0    1ALL\n");
++    }else{
++      fprintf(e->frd," -4  %-8s    1    1\n -5  %-8s    1    1    0    0\n",scalar[j-2],scalar[j-2]);
++    }
++    for(element=0;element<e->m.ne;element++) if(e->offset[element]>=0){
++      double *p=properties(e,element),value;
++      if(j==2) value=e->m.ipkon[element]>=0?1.:0.;
++      else value=(p&&p[5]!=0.)?p[slot[j>=3?j-3:0]]:-1.;
++      for(a=0;a<8;a++){
++        node=e->m.kon[e->offset[element]+a]-1;
++        if(j<2){
++          const double *field=j==0?u:velocity;
++          fprintf(e->frd," -1%10" ITGFORMAT "%12.5E%12.5E%12.5E\n",8*element+a+1,
++                  field[e->m.mt*node+1],field[e->m.mt*node+2],field[e->m.mt*node+3]);
++        }else fprintf(e->frd," -1%10" ITGFORMAT "%12.5E\n",8*element+a+1,value);
++      }
++    }
++    fprintf(e->frd," -3\n");
++  }
++  fflush(e->frd);
++}
++
++void erosion_report(Erosion *e,const double *u,const double *velocity,ITG output){
++  ITG node,dof,element,active=0;double mass=0.,momentum[3]={0.},kinetic=0.;
++  if(!e->enabled) return;
++  for(element=0;element<e->m.ne;element++) if(e->m.ipkon[element]>=0) active++;
++  for(node=0;node<e->m.nk;node++){
++    mass+=e->nodal_mass[node];
++    for(dof=1;dof<=3;dof++){
++      double v=velocity[e->m.mt*node+dof];
++      momentum[dof-1]+=e->nodal_mass[node]*v;kinetic+=.5*e->nodal_mass[node]*v*v;
++    }
++  }
++  fprintf(e->ledger,"S %" ITGFORMAT " %" ITGFORMAT " %.17g %" ITGFORMAT " %.17g %.17g %.17g %.17g %.17g\n",
++          e->step,e->inc,e->time,active,mass,momentum[0],momentum[1],momentum[2],kinetic);
++  fflush(e->ledger);
++  if(output||e->changed) erosion_frd(e,u,velocity);
++}
++void erosion_cleanup(Erosion *e){
++  if(!e->enabled) return;
++  if(current_erosion==e) current_erosion=NULL;
++  fclose(e->ledger);
++  if(e->frd){fprintf(e->frd," 9999\n");fclose(e->frd);}
++  free(e->was_active);free(e->offset);free(e->element_mass);
++  free(e->nodal_mass);free(e->original_mass);memset(e,0,sizeof(*e));
++}
+diff --git a/src/erosion.h b/src/erosion.h
+new file mode 100644
+index 0000000..737b1a7
+--- /dev/null
++++ b/src/erosion.h
+@@ -0,0 +1,38 @@
++/* Explicit C3D8 erosion execution context, GPL-2.0-or-later. */
++#ifndef CCX_EROSION_H
++#define CCX_EROSION_H
++
++typedef struct {
++  ITG ne,nk,mt,mint,matstride,ntmat,nmethod,iexpl,thermal,nmpc,ntie;
++  ITG ntrans,mscale,nener,ndamp,nstate,large;
++  ITG *kon,*ipkon,*ielmat,*ielprop,*nactdof,*nrhcon,*nelcon;
++  char *lakon;
++  double *co,*prop,*rhcon;
++  void (*event)(ITG *,ITG *,double *,ITG *,double *,double *,double *);
++} ErosionMesh;
++
++typedef struct {
++  ErosionMesh m;
++  ITG enabled,armed,step,inc,changed;
++  ITG *was_active,*offset;
++  double *element_mass,*nodal_mass,*original_mass;
++  double time;
++  FILE *ledger,*frd;
++  ITG frd_counter,frd_frames;
++  char job[160];
++} Erosion;
++
++void FORTRAN(writeerosion,(ITG *step,ITG *inc,double *time,ITG *element,
++                           double *mass,double *momentum,double *kinetic));
++void erosion_prepare(Erosion *e,const ErosionMesh *mesh,const char *job);
++void erosion_check_mass(Erosion *e,const double *diagonal);
++void erosion_arm(Erosion *e,ITG armed,ITG step,ITG inc,double time);
++void erosion_trial_guard(const double *displacement);
++ITG erosion_accept(Erosion *e,double *diagonal,const double *u,
++                   const double *state,double *velocity);
++void erosion_acceleration(Erosion *e,const double *diagonal,const double *force,
++                          const double *external,double *velocity,double *acceleration);
++void erosion_mask(Erosion *e,double *correction,double *velocity,double *acceleration);
++void erosion_report(Erosion *e,const double *u,const double *velocity,ITG output);
++void erosion_cleanup(Erosion *e);
++#endif
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 4da63c8..d05bdb6 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -20,6 +20,7 @@
+ #include <stdlib.h>
+ #include "CalculiX.h"
+ #include "riks.h"
++#include "erosion.h"
+ #include "mortar.h"
+ #ifdef SPOOLES
+ #include "spooles.h"
+@@ -177,6 +178,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     *qb=NULL,*aloc=NULL,dtmin,*fric=NULL,*aubi=NULL,*auib=NULL;
+ 	 
+   Riks riks={0};
++  Erosion erosion={0};
++  ErosionMesh erosion_mesh={0};
+   ITG riks_idrct=(*idrct==2)?0:*idrct;
+   double riks_dlambda;
+   FILE *f1;
+@@ -933,6 +936,24 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     }
+   }
+ 
++  erosion_mesh.ne=*ne;erosion_mesh.nk=*nk;erosion_mesh.mt=mt;
++  erosion_mesh.mint=mi[0];erosion_mesh.matstride=mi[2];erosion_mesh.ntmat=*ntmat_;
++  erosion_mesh.nmethod=*nmethod;erosion_mesh.iexpl=*iexpl;erosion_mesh.thermal=*ithermal;
++  erosion_mesh.nmpc=*nmpc;erosion_mesh.ntie=*ntie;erosion_mesh.ntrans=*ntrans;
++  erosion_mesh.mscale=mscalmethod;erosion_mesh.nener=*nener;erosion_mesh.ndamp=idamping;
++  erosion_mesh.nstate=*nstate_;erosion_mesh.large=iperturb[1];
++  erosion_mesh.kon=kon;erosion_mesh.ipkon=ipkon;erosion_mesh.ielmat=ielmat;
++  erosion_mesh.ielprop=ielprop;erosion_mesh.nactdof=nactdof;erosion_mesh.nrhcon=nrhcon;
++  erosion_mesh.nelcon=nelcon;erosion_mesh.lakon=lakon;erosion_mesh.co=co;
++  erosion_mesh.prop=prop;erosion_mesh.rhcon=rhcon;
++  erosion_mesh.event=FORTRAN(writeerosion,);
++  erosion_prepare(&erosion,&erosion_mesh,jobnamec);
++  if(erosion.enabled){
++    if(*nef||*network||isensitivity) riks_error("ELEMENT DELETION requires a structural analysis without sensitivity");
++    for(i=0;i<*nbody;i++) if(ibody[3*i]!=2)
++      riks_error("ELEMENT DELETION currently supports GRAV body loads only");
++  }
++
+   if(!riks.active)
+   FORTRAN(checktime,(itpamp,namta,tinc,ttime,amta,tmin,inext,&itp,istep,tper));
+   dtheta=(*tinc)/(*tper);
+@@ -1527,7 +1548,9 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+        no new mass calculation is necessary for the remaining iterations
+        in the present step */
+       
+-    mass[0]=0;intscheme=0;
++    mass[0]=0;
++    if(erosion.enabled&&mscalmethod!=0) riks_error("ELEMENT DELETION does not support mass scaling");
++    erosion_check_mass(&erosion,adb);intscheme=0;
+     energyref=energy[0]+energy[1]+energy[2]+energy[3];
+ 
+     if(*iexpl<=1){
+@@ -3164,6 +3187,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       /* explicit dynamic step */
+       
+       else{
++        erosion_mask(&erosion,b,veold,accold);
+ 	if(((mscalmethod==0)||(mscalmethod==2))&&(*mortar!=-1)){
+ 	  if(*ithermal!=2){
+ 	    isiz=neq[0];divparll(b,adb,&isiz,&num_cpus);
+@@ -3302,6 +3326,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 		   network);
+ 		   }else{*/
+ 	if(ne1d2d==1)NNEW(inum,ITG,*nk);
++        erosion_arm(&erosion,1,*istep,iinc,*ttime+time);
+ 	results(co,nk,kon,ipkon,lakon,ne,v,stn,inum,stx,
+ 		elcon,nelcon,rhcon,nrhcon,alcon,nalcon,alzero,ielmat,
+ 		ielorien,norien,orab,ntmat_,t0,t1act,ithermal,
+@@ -3325,6 +3350,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 		ndirboun2,nodeboun2,xboun2,&nmpc2,ipompc2,nodempc2,coefmpc2,
+ 		labmpc2,ikboun2,ilboun2,ikmpc2,ilmpc2,&mortartrafoflag,
+ 		&intscheme,physcon);
++        erosion_arm(&erosion,0,*istep,iinc,*ttime+time);
+ 	if(ne1d2d==1)SFREE(inum);
+ 	//     }
+ 
+@@ -3657,6 +3683,68 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       SFREE(islavactdof);
+     }
+     
++    if((icutb==0)&&erosion.enabled){
++      erosion_arm(&erosion,0,*istep,iinc,*ttime+time);
++      if(erosion_accept(&erosion,adb,vold,xstate,veold)){
++        /* Re-evaluate retained internal and external forces at the same
++           accepted position, without advancing kinematics or material time. */
++        MNEW(v,double,mt**nk);MNEW(fn,double,mt**nk);
++        NNEW(stx,double,6*mi[0]**ne);
++        isiz=mt**nk;cpypardou(v,vold,&isiz,&num_cpus);
++        iout=-1;
++	results(co,nk,kon,ipkon,lakon,ne,v,stn,inum,stx,
++		elcon,nelcon,rhcon,nrhcon,alcon,nalcon,alzero,ielmat,
++		ielorien,norien,orab,ntmat_,t0,t1act,ithermal,
++		prestr,iprestr,filab,eme,emn,een,iperturb,
++		f,fn,nactdof,&iout,qa,vold,b,nodeboun,
++		ndirboun,xbounact,nboun,ipompc,
++		nodempc,coefmpc,labmpc,nmpc,nmethod,cam,&neq[1],veold,accold,
++		&bet,&gam,&dtime,&time,ttime,plicon,nplicon,plkcon,nplkcon,
++		xstateini,xstiff,xstate,npmat_,epn,matname,mi,&ielas,
++		&icmd,ncmat_,nstate_,stiini,vini,ikboun,ilboun,ener,enern,
++		emeini,xstaten,eei,enerini,cocon,ncocon,set,nset,istartset,
++		iendset,ialset,nprint,prlab,prset,qfx,qfn,trab,inotr,ntrans,
++		fmpc,nelemload,nload,ikmpc,ilmpc,istep,&iinc,springarea,
++		&reltime,&ne0,thicke,shcon,nshcon,
++		sideload,xloadact,xloadold,&icfd,inomat,pslavsurf,pmastsurf,
++		mortar,islavact,cdn,islavnode,nslavnode,ntie,clearini,
++		islavsurf,ielprop,prop,energyini,energy,&kscale,iponoel,
++		inoel,nener,orname,network,ipobody,xbodyact,ibody,typeboun,
++		itiefac,tieset,smscale,&mscalmethod,nbody,t0g,t1g,
++		islavelinv,autloc,irowtloc,jqtloc,&nboun2,
++		ndirboun2,nodeboun2,xboun2,&nmpc2,ipompc2,nodempc2,coefmpc2,
++		labmpc2,ikboun2,ilboun2,ikmpc2,ilmpc2,&mortartrafoflag,
++		&intscheme,physcon);
++        isiz=6*mi[0]*ne0;cpypardou(sti,stx,&isiz,&num_cpus);
++        SFREE(v);SFREE(fn);SFREE(stx);iout=0;
++        DOUMEMSET(fnext,0,mt**nk,0.);
++	rhsmain(co,nk,kon,ipkon,lakon,ne,
++	  	ipompc,nodempc,coefmpc,nmpc,nodeforc,ndirforc,xforcact,
++	  	nforc,nelemload,sideload,xloadact,nload,xbodyact,ipobody,
++	  	nbody,cgr,fext,nactdof,&neq[1],
++	  	nmethod,ikmpc,ilmpc,
++	  	elcon,nelcon,rhcon,nrhcon,alcon,nalcon,alzero,
++	  	ielmat,ielorien,norien,orab,ntmat_,
++	  	t0,t1act,ithermal,iprestr,vold,iperturb,
++	  	iexpl,plicon,nplicon,plkcon,nplkcon,
++	  	npmat_,ttime,&time,istep,&iinc,&dtime,physcon,ibody,
++	  	xbodyold,&reltime,veold,matname,mi,ikactmech,
++	  	&nactmech,ielprop,prop,sti,xstateini,xstate,nstate_,
++	        ntrans,inotr,trab,fnext);
++      FORTRAN(calcstabletimeincvol,(&ne0,elcon,nelcon,rhcon,nrhcon,alcon,
++				    nalcon,orab,ntmat_,ithermal,alzero,plicon,
++				    nplicon,plkcon,nplkcon,npmat_,mi,&dtime,
++				    xstiff,ncmat_,vold,ielmat,t0,t1,matname,
++				    lakon,wavespeed,nmat,ipkon,co,kon,&dtvol,
++				    alpha,smscale,&dtset,&mscalmethod,mortar,
++				    jobnamef));
++        printf(" ELEMENT DELETION: retained-volume stable increment %.12g\n",dtvol);
++        erosion_acceleration(&erosion,adb,f,fext,veold,accold);
++      }
++      erosion_mask(&erosion,b,veold,accold);
++      erosion_report(&erosion,vold,veold,(jout[0]==jprint)||(theta>=1.));
++    }
++
+     /* printing the energies (only for dynamic calculations) */
+ 
+     if((icutb==0)&&(*nmethod==4)&&(*ithermal<2)&&(jout[0]==jprint)&&
+@@ -4257,6 +4345,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     }
+   }
+   
++  erosion_cleanup(&erosion);
+   riks_cleanup(&riks);
+   SFREE(f);SFREE(b);
+   SFREE(xbounact);SFREE(xforcact);SFREE(xloadact);SFREE(xbodyact);
+diff --git a/src/readinput.c b/src/readinput.c
+index 06568aa..4eef952 100644
+--- a/src/readinput.c
++++ b/src/readinput.c
+@@ -281,6 +281,9 @@ void readinput(char *jobnamec,char **inpcp,ITG *nline,ITG *nset,
+         FORTRAN(keystart,(&ifreeinp,ipoinp,inp,"MATERIAL",
+                           nline,&ikey));
+       }
++      else if(strcmp1(&buff[0],"*ELEMENTDELETION")==0){
++        FORTRAN(keystart,(&ifreeinp,ipoinp,inp,"REST",nline,&ikey));
++      }
+       else if((strcmp1(&buff[0],"*ELEMENT")==0)&&
+               (strcmp1(&buff[0],"*ELEMENTOUTPUT")!=0)){
+         (*nset)++;
+diff --git a/src/results.c b/src/results.c
+index 0091810..6392389 100644
+--- a/src/results.c
++++ b/src/results.c
+@@ -21,6 +21,7 @@
+ #include <stdlib.h>
+ #include <pthread.h>
+ #include "CalculiX.h"
++#include "erosion.h"
+ #include "mortar.h"
+ 
+ static char *lakon1,*matname1,*sideload1;
+@@ -186,6 +187,8 @@ void results(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+ 	       network);
+   }
+ 
++  erosion_trial_guard(v);
++
+   /* next statement allows for storing the displacements in each
+      iteration: for debugging purposes */
+ 
+-- 
+2.43.0
+

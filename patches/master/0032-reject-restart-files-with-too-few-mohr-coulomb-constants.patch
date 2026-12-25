@@ -1,0 +1,57 @@
+From e376fc184b46adf758dfd97392b1d5b49c32259a Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Wed, 23 Dec 2026 11:43:20 -0700
+Subject: [PATCH] Reject restart files with too few Mohr-Coulomb constants
+
+Since patches 0023 and 0025 a *MOHR COULOMB material carries seven
+constants (E, nu, k, m, the HYPERBOLIC flag and the two flow-potential
+eccentricities), and ncmat_ is at least 7 whenever one is defined.
+A restart file written by an older build stores ncmat_ = 4. The
+material data then read and write constants 5 to 7 past the end of
+arrays sized from the file (elconloc(ncmat_) in resultsmech.f), and
+the run aborts in the stress calculation with "free(): invalid
+pointer" (issue 022; one-element restart, 2026-12-23).
+
+restartread.f now stops with exit 201 and a message naming the cause
+when the file holds a Mohr-Coulomb material and fewer than seven
+constants. Files written by this build, and models without
+Mohr-Coulomb materials, are read unchanged. Material cards after
+*RESTART,READ are rejected by CalculiX in any case, so HYPERBOLIC
+cannot be requested on a restart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/restartread.f | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/restartread.f b/src/restartread.f
+index def8db6..b35d9ec 100644
+--- a/src/restartread.f
++++ b/src/restartread.f
+@@ -306,6 +306,23 @@
+ !     
+       read(15)(elcon(i),i=1,(ncmat_+1)*ntmat_*nmat)
+       read(15)(nelcon(i),i=1,2*nmat)
++!
++!     Mohr-Coulomb materials (nelcon -53) carry seven constants since
++!     patches 0023/0025 (issue 022): E, nu, k, m, the HYPERBOLIC flag
++!     and the two flow-potential eccentricities. Arrays such as
++!     elconloc(ncmat_) are sized from the restart file, so a file
++!     written with fewer constants cannot be continued.
++!
++      do i=1,nmat
++        if((nelcon(2*i-1).eq.-53).and.(ncmat_.lt.7)) then
++          write(*,*) '*ERROR reading *RESTART,READ: the restart file'
++          write(*,*) '       stores',ncmat_,' material constants;'
++          write(*,*) '       *MOHR COULOMB needs 7 in this build.'
++          write(*,*) '       The file was written by an older build;'
++          write(*,*) '       rerun the job from the start.'
++          call exit(201)
++        endif
++      enddo
+ !     
+ !     damage constants
+ !
+-- 
+2.43.0
+

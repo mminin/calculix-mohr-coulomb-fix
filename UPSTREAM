@@ -1,0 +1,5 @@
+# name          url                                                         pin (git commit, or sha256 of the file)
+ccx-master      https://github.com/Dhondtguido/CalculiX.git                 9ba5d76cbffbae15aba9d1da81559b2761a9c061
+ccx-2.21-src    http://www.dhondt.de/ccx_2.21.src.tar.bz2                   52a20ef7216c6e2de75eae460539915640e3140ec4a2f631a9301e01eda605ad
+ccx-2.21-test   http://www.dhondt.de/ccx_2.21.test.tar.bz2                  094a0a2ec324fc6f937a96e932b488f48f31ad8d5d1186cd14437e6dc3e599ea
+spooles-2.2     https://www.netlib.org/linalg/spooles/spooles.2.2.tgz       a84559a0e987a1e423055ef4fdf3035d55b65bbe4bf915efaa1a35bef7f8c5dd

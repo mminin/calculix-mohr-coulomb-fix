@@ -1,0 +1,553 @@
+From 0bd6e77aef0328115733922147fb3dd3f295776a Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 3 Dec 2026 13:50:40 -0700
+Subject: [PATCH] Add automatic stabilization of nonlinear static steps
+
+Add Abaqus-style automatic stabilization to *STATIC (issue 025): viscous
+forces F_v = c M* (u - u_start)/dt, with M* the consistent mass matrix
+assembled once per step with unit density, are added to the equilibrium
+equations, K + (c/dt) M* on the left and -F_v on the right, in the
+symmetric and the non-symmetric (non-associated) solver path.
+
+Input as in Abaqus: STABILIZE (dissipated energy fraction 2e-4, adaptive
+with ALLSDTOL 0.05), STABILIZE=fraction (constant factor), FACTOR=c,
+ALLSDTOL[=tol] and CONTINUE=YES. The initial factor makes the mean damping
+diagonal over the step time equal to the fraction times the mean stiffness
+diagonal; after the first increment it is recalculated from the strain
+energy of that increment extrapolated over the step, unless that energy is
+not positive (warning). The adaptive scheme limits the incremental
+ALLSD/ALLIE ratio and raises the factor after cutbacks or slow
+convergence. Per-increment energies, factor and the largest viscous to
+external force ratio are written to jobname.stab; a warning is printed
+when ALLSD/ALLIE exceeds the tolerance.
+
+Riks, contact/ties, coupled thermal and explicit steps, and the optional
+Mohr-Coulomb line search are rejected. Without STABILIZE the results are
+unchanged.
+
+Rebased onto patches 0024 (relaxation) and 0025. Keep both keyword
+parsers and reject STABILIZE together with RELAXATION.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+AI-assisted-by: OpenAI Codex GPT-6
+---
+ src/Makefile.inc |   1 +
+ src/nonlingeo.c  |  53 +++++++++++++
+ src/stabilize.c  | 200 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/stabilize.h  |  32 ++++++++
+ src/statics.f    |  77 +++++++++++++++++-
+ 5 files changed, 361 insertions(+), 2 deletions(-)
+ create mode 100644 src/stabilize.c
+ create mode 100644 src/stabilize.h
+
+diff --git a/src/Makefile.inc b/src/Makefile.inc
+index 91bfef2..752790f 100644
+--- a/src/Makefile.inc
++++ b/src/Makefile.inc
+@@ -1078,6 +1078,7 @@ erodingcontact.c \
+ mccutoff.c \
+ riksstop.c \
+ relaxation.c \
++stabilize.c \
+ nonlingeo.c \
+ objectivemain_se.c \
+ packagingmain.c \
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index e984bf4..8843dfd 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -20,6 +20,7 @@
+ #include <stdlib.h>
+ #include "CalculiX.h"
+ #include "riks.h"
++#include "stabilize.h"
+ #include "relaxation.h"
+ #include "erosion.h"
+ #include "mortar.h"
+@@ -180,6 +181,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     *qb=NULL,*aloc=NULL,dtmin,*fric=NULL,*aubi=NULL,*auib=NULL;
+ 	 
+   Riks riks={0};
++  Stabilize stab={0};
+   Relax relax={0};
+   ITG mc_ls=0,mc_ls_failed=0,mc_ls_try;
+   double mc_merit0=0.,mc_merit1=0.,mc_noise=0.,mc_alpha=1.;
+@@ -911,6 +913,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   
+   /* normalizing the time */
+   
++  stabilize_begin(&stab,*istep,*nmethod,*idrct,*iexpl,*ithermal,*ntie,*mortar,
++                  *tper,neq[0],nzs[0],jobnamec);
+   if(*idrct==2){
+     if((*nmethod!=1)||(*iexpl!=0)||(*isolver!=0)||(*ithermal>1)||
+        (*ntie>0)||(*nef>0)||(*network>0)||isensitivity)
+@@ -1777,6 +1781,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     }
+       
+     if(riks.active) riks_begin(&riks,icutb,dtheta**tper);
++    if(stab.active) stabilize_attempt(&stab,icutb);
+ 
+     /* determining the actual loads at the end of the new increment*/
+       
+@@ -2793,6 +2798,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 		     fini,islavnode,nslavnode,mortar,ntie,f_cm,f_cs,mi,
+ 		     nzs,&nasym,&idamping,veold,adc,auc,cvini,cv,&alpham,
+ 		     &num_cpus);
++        if(stab.active) stabilize_rhs(&stab,b,vold,vini,nactdof,mt,*nk,dtime,jq,irow,0);
+         mc_ls_failed=0;mc_merit0=0.;mc_noise=0.;mc_alpha=1.;
+         if(mc_ls&&mc_present&&!riks.active){
+           for(k=0;k<neq[0];k++){
+@@ -3023,6 +3029,47 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	for(k=0;k<neq[1]+1;++k){printf("jq=%" ITGFORMAT ",%d\n",k,jq[k]);}
+ 	for(k=0;k<neq[1];++k){printf("icol=%" ITGFORMAT ",%d %d\n",k,icol[k],jq[k+1]-jq[k]);}*/
+       
++	if(stab.active){
++	  if(!stab.mass_ready){
++	    /* unit-density consistent mass matrix M*, assembled once per step;
++	       the stiffness computed alongside is discarded */
++	    double *stab_ad=NULL,*stab_au=NULL,*stab_fext=NULL,*stab_md=NULL,
++	      *stab_mu=NULL,*stab_rhcon=NULL;
++	    ITG *stab_nrhcon=NULL,stab_mass[2]={1,0};
++	    NNEW(stab_ad,double,neq[1]);NNEW(stab_au,double,nzs[1]);
++	    NNEW(stab_fext,double,neq[1]);NNEW(stab_md,double,neq[1]);
++	    NNEW(stab_mu,double,nzs[1]);
++	    stabilize_unit_density(*nmat,*ntmat_,&stab_rhcon,&stab_nrhcon);
++	mafillsmmain(co,nk,kon,ipkon,lakon,ne,nodeboun,ndirboun,xbounact,nboun,
++		     ipompc,nodempc,coefmpc,nmpc,nodeforc,ndirforc,xforcact,
++		     nforc,nelemload,sideload,xloadact,nload,xbodyact,ipobody,
++		     nbody,cgr,stab_ad,stab_au,stab_fext,nactdof,icol,jq,irow,neq,nzl,
++		     nmethod,ikmpc,ilmpc,ikboun,ilboun,
++		     elcon,nelcon,stab_rhcon,stab_nrhcon,alcon,nalcon,alzero,
++		     ielmat,ielorien,norien,orab,ntmat_,
++		     t0,t1act,ithermal,prestr,iprestr,vold,iperturb,sti,
++		     nzs,stx,stab_md,stab_mu,iexpl,plicon,nplicon,plkcon,nplkcon,
++		     xstiff,npmat_,&dtime,matname,mi,
++		     ncmat_,stab_mass,&stiffness,&buckling,&rhsi,&intscheme,
++		     physcon,shcon,nshcon,cocon,ncocon,ttime,&time,istep,&iinc,
++		     &coriolis,ibody,xloadold,&reltime,veold,springarea,nstate_,
++		     xstateini,xstate,thicke,integerglob,doubleglob,
++		     tieset,istartset,iendset,ialset,ntie,&nasym,pslavsurf,
++		     pmastsurf,mortar,clearini,ielprop,prop,&ne0,fnext,&kscale,
++		     iponoel,inoel,network,ntrans,inotr,trab,smscale,
++		     &mscalmethod,set,nset,islavelinv,autloc,irowtloc,jqtloc,
++		     &mortartrafoflag);
++	    if(*nmethod!=1){
++	      printf(" *ERROR in automatic stabilization: mass matrix assembly failed\n");
++	      FORTRAN(stop,());
++	    }
++	    stabilize_set_mass(&stab,stab_md,stab_mu,ad);
++	    SFREE(stab_ad);SFREE(stab_au);SFREE(stab_fext);
++	    SFREE(stab_rhcon);SFREE(stab_nrhcon);
++	  }
++	  stabilize_lhs(&stab,ad,au,nzs[2],nasym,dtime);
++	}
++
+ 	if(*isolver==0){
+ #ifdef SPOOLES
+ 	  if(*ithermal<2){
+@@ -3627,6 +3674,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 		     &num_cpus);
+       }
+ 
++      if(stab.active) stabilize_rhs(&stab,b,v,vini,nactdof,mt,*nk,dtime,jq,irow,1);
++
+       /* fix residuals for mortar contact, add contact forces */
+       
+       if(*mortar>1){
+@@ -4100,6 +4149,9 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 
+     }
+ 
++    if(stab.active&&(icutb==0))
++      stabilize_accept(&stab,*istep,iinc,theta**tper,dtime,vold,vini,nactdof,mt,
++                       *nk,f,fini,fext,jq,irow,iit);
+     if(riks.active&&(icutb==0)){
+       if(riks.stop_interpolated){
+         ITG *mapped;NNEW(mapped,ITG,*nk);
+@@ -4525,6 +4577,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   
+   erodingcontact_cleanup(&erosion);
+   erosion_cleanup(&erosion);
++  stabilize_end(&stab,*istep);
+   riks_cleanup(&riks);
+   SFREE(f);SFREE(b);
+   SFREE(xbounact);SFREE(xforcact);SFREE(xloadact);SFREE(xbodyact);
+diff --git a/src/stabilize.c b/src/stabilize.c
+new file mode 100644
+index 0000000..0cb6a3e
+--- /dev/null
++++ b/src/stabilize.c
+@@ -0,0 +1,200 @@
++/* Automatic stabilization of nonlinear static steps, GPL-2.0-or-later.
++   Abaqus *STATIC, STABILIZE semantics (see issue 025): viscous forces
++   F_v = c M* (u - u_start)/dt with M* the unit-density consistent mass
++   matrix.  Input is read on the main thread; per-step state lives in the
++   solver's Stabilize structure. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include "CalculiX.h"
++#include "stabilize.h"
++
++static ITG cfg_step=0,cfg_on=0,cfg_cont=0,file_started=0;
++static double cfg_fraction=2.e-4,cfg_factor=0.,cfg_tol=0.05,previous_c=0.;
++
++void FORTRAN(stabilizeconfig,(ITG *step,ITG *on,double *fraction,double *factor,
++                              double *tol,ITG *cont)){
++  cfg_step=*step;cfg_on=*on;cfg_fraction=*fraction;cfg_factor=*factor;
++  cfg_tol=*tol;cfg_cont=*cont;
++}
++
++static void stab_error(const char *message){
++  printf("\n *ERROR in *STATIC, STABILIZE: %s\n\n",message);
++  FORTRAN(stop,());
++}
++
++void stabilize_begin(Stabilize *s,ITG istep,ITG nmethod,ITG idrct,ITG iexpl,
++                     ITG ithermal,ITG ntie,ITG mortar,double tper,ITG n,ITG nz,
++                     char *jobnamec){
++  char path[200];const char *ls;size_t len;
++  memset(s,0,sizeof(*s));
++  if(!cfg_on||cfg_step!=istep) return;
++  if(nmethod!=1) stab_error("only nonlinear *STATIC steps are supported");
++  if(idrct==2) stab_error("cannot be combined with RIKS");
++  if(iexpl>1) stab_error("explicit steps are not supported");
++  if(ithermal>1) stab_error("coupled thermal steps are not supported");
++  if((ntie>0)||(mortar>0)) stab_error("contact and tie constraints are not supported yet");
++  ls=getenv("CCX_MC_LINE_SEARCH");
++  if(ls&&strcmp(ls,"1")==0) stab_error("cannot be combined with CCX_MC_LINE_SEARCH=1");
++  s->active=1;s->fraction=cfg_fraction;s->factor=cfg_factor;s->tol=cfg_tol;
++  s->adaptive=(cfg_tol>0.);s->have_factor=(cfg_factor>0.);
++  s->tper=tper;s->n=n;s->nz=nz;
++  if(cfg_cont&&(previous_c>0.)){s->c=previous_c;s->from_previous=1;}
++  else if(s->have_factor) s->c=s->factor;
++  NNEW(s->du,double,n);NNEW(s->y,double,n);
++  len=strcspn(jobnamec," ");if(len>180) len=180;
++  memcpy(path,jobnamec,len);strcpy(path+len,".stab");
++  s->out=fopen(path,file_started?"a":"w");
++  if(!s->out) stab_error("cannot open the .stab output file");
++  file_started=1;
++  fprintf(s->out,"# step %" ITGFORMAT " stabilization: fraction %.6e factor %.6e"
++          " ALLSDTOL %.6e (%s)%s\n",istep,s->fraction,s->factor,s->tol,
++          s->adaptive?"adaptive":"constant factor",
++          s->from_previous?", factor continued from the previous step":"");
++  fprintf(s->out,"# step increment step_time dt factor dALLSD dALLIE ALLSD ALLIE "
++          "ALLSD/|ALLIE| max_viscous/max_external attempts iterations\n");
++  printf(" automatic stabilization: dissipated energy fraction %e, ALLSDTOL %e%s\n",
++         s->fraction,s->tol,s->adaptive?" (adaptive)":" (constant factor)");
++}
++
++void stabilize_unit_density(ITG nmat,ITG ntmat_,double **rhcon,ITG **nrhcon){
++  ITG i;
++  NNEW(*rhcon,double,2*ntmat_*nmat);NNEW(*nrhcon,ITG,nmat);
++  for(i=0;i<nmat;i++){
++    (*nrhcon)[i]=1;
++    (*rhcon)[2*ntmat_*i]=0.;
++    (*rhcon)[2*ntmat_*i+1]=1.;
++  }
++}
++
++void stabilize_set_mass(Stabilize *s,double *md,double *mu,double *kdiag){
++  ITG k;double sk=0.,sm=0.;
++  s->md=md;s->mu=mu;s->mass_ready=1;
++  for(k=0;k<s->n;k++){sk+=fabs(kdiag[k]);sm+=fabs(md[k]);}
++  if(!(sm>0.)||!(sk>0.)) stab_error("the unit-density mass matrix or the stiffness is zero");
++  /* initial factor (Abaqus): mean damping-matrix component / step time
++     = dissipated energy fraction * mean stiffness component (diagonals) */
++  s->cinit=s->fraction*s->tper*sk/sm;
++  if(!(s->c>0.)) s->c=s->cinit;
++  printf(" automatic stabilization: initial damping factor %e\n",s->c);
++}
++
++void stabilize_lhs(Stabilize *s,double *ad,double *au,ITG nzs2,ITG nasym,
++                   double dtime){
++  ITG k;double scale=s->c/dtime;
++  for(k=0;k<s->n;k++) ad[k]+=scale*s->md[k];
++  for(k=0;k<s->nz;k++) au[k]+=scale*s->mu[k];
++  if(nasym>0) for(k=0;k<s->nz;k++) au[nzs2+k]+=scale*s->mu[k];
++}
++
++static void stab_velocity(Stabilize *s,double *u,double *uini,ITG *nactdof,
++                          ITG mt,ITG nk,ITG *jq,ITG *irow){
++  ITG i,j,k,eq,n=s->n;
++  memset(s->du,0,sizeof(double)*n);
++  for(i=0;i<nk;i++) for(j=1;j<4;j++){
++    eq=nactdof[mt*i+j];
++    if((eq>0)&&(eq<=n)) s->du[eq-1]=u[mt*i+j]-uini[mt*i+j];
++  }
++  /* y = M* du; M* symmetric: diagonal md, strict lower triangle mu stored
++     by columns (1-based jq column pointers, irow row numbers) */
++  for(j=0;j<n;j++) s->y[j]=s->md[j]*s->du[j];
++  for(j=0;j<n;j++){
++    for(k=jq[j]-1;k<jq[j+1]-1;k++){
++      i=irow[k]-1;
++      s->y[i]+=s->mu[k]*s->du[j];
++      s->y[j]+=s->mu[k]*s->du[i];
++    }
++  }
++}
++
++void stabilize_rhs(Stabilize *s,double *b,double *u,double *uini,ITG *nactdof,
++                   ITG mt,ITG nk,double dtime,ITG *jq,ITG *irow,ITG solved){
++  ITG k;double scale=s->c/dtime,fv;
++  if(solved) s->iterations++;
++  if(!s->mass_ready) return;
++  stab_velocity(s,u,uini,nactdof,mt,nk,jq,irow);
++  s->vfmax=0.;
++  for(k=0;k<s->n;k++){
++    fv=scale*s->y[k];b[k]-=fv;
++    if(fabs(fv)>s->vfmax) s->vfmax=fabs(fv);
++  }
++}
++
++void stabilize_attempt(Stabilize *s,ITG icutb){
++  s->attempts++;s->iterations=0;
++  /* adaptive: a cutback signals an unstable increment; more damping */
++  if(s->adaptive&&(icutb>0)&&s->first_done&&(s->c<1.e3*s->c0)) s->c*=2.;
++}
++
++void stabilize_accept(Stabilize *s,ITG istep,ITG iinc,double steptime,
++                      double dtime,double *u,double *uini,ITG *nactdof,ITG mt,
++                      ITG nk,double *f,double *fini,double *fext,ITG *jq,
++                      ITG *irow,ITG iit){
++  ITG k;double uMu=0.,dsd,die=0.,fmax=0.,ymax=0.,used=s->c,ratio,inc_ratio;
++  (void)iit;iit=s->iterations;  /* nonlingeo resets iit before acceptance */
++  stab_velocity(s,u,uini,nactdof,mt,nk,jq,irow);
++  for(k=0;k<s->n;k++){
++    uMu+=s->du[k]*s->y[k];
++    die+=s->du[k]*0.5*(fini[k]+f[k]);
++    if(fabs(fext[k])>fmax) fmax=fabs(fext[k]);
++    if(fabs(s->y[k])>ymax) ymax=fabs(s->y[k]);
++  }
++  dsd=s->c*uMu/dtime;
++  s->allsd+=dsd;s->allie+=die;
++  s->vfratio=(fmax>0.)?s->c/dtime*ymax/fmax:0.;
++  ratio=(fabs(s->allie)>0.)?s->allsd/fabs(s->allie):0.;
++  inc_ratio=(fabs(die)>0.)?dsd/fabs(die):0.;
++  s->increments++;
++  fprintf(s->out,"%" ITGFORMAT " %" ITGFORMAT " %.10e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %"
++          ITGFORMAT " %" ITGFORMAT "\n",istep,iinc,steptime,dtime,used,dsd,die,
++          s->allsd,s->allie,ratio,s->vfratio,s->attempts,iit);
++  fflush(s->out);
++  if(!s->first_done){
++    s->first_done=1;
++    if(!s->have_factor&&!s->from_previous){
++      /* damping energy of an increment like the first = fraction times the
++         strain energy extrapolated linearly from the first increment over
++         the step: c u'M*u/dt1 = fraction * dE1 * T/dt1 */
++      if((die>0.)&&(uMu>0.)){
++        s->c=s->fraction*die*s->tper/uMu;
++        printf(" automatic stabilization: damping factor from the first increment %e\n",s->c);
++      }else{
++        printf(" *WARNING in automatic stabilization: the strain energy change of the first"
++               " increment is not positive; the initial damping factor %e is kept and may"
++               " not be appropriate. Check ALLSD/ALLIE and the viscous forces.\n",s->c);
++      }
++    }
++    s->c0=s->c;
++  }else if(s->adaptive){
++    if((ratio>s->tol)&&(inc_ratio>s->tol)) s->c*=(s->tol/inc_ratio>0.1)?s->tol/inc_ratio:0.1;
++    else if((s->attempts>1)||(iit>8)) s->c*=1.5;
++    else if((iit<=4)&&(s->attempts==1)) s->c*=0.8;
++    if(s->c<1.e-3*s->c0) s->c=1.e-3*s->c0;
++    if(s->c>1.e3*s->c0) s->c=1.e3*s->c0;
++  }
++  if(!s->adaptive&&(ratio>0.05)&&(s->increments>1))
++    printf(" *WARNING in automatic stabilization: ALLSD/ALLIE = %e exceeds 0.05\n",ratio);
++  s->attempts=0;
++  previous_c=s->c;
++}
++
++void stabilize_end(Stabilize *s,ITG istep){
++  double ratio;
++  if(!s->active) return;
++  ratio=(fabs(s->allie)>0.)?s->allsd/fabs(s->allie):0.;
++  printf(" automatic stabilization, step %" ITGFORMAT ": ALLSD %e, ALLIE %e, ratio %e,"
++         " final damping factor %e\n",istep,s->allsd,s->allie,ratio,s->c);
++  if(ratio>((s->tol>0.)?s->tol:0.05))
++    printf(" *WARNING in automatic stabilization: the dissipated stabilization energy is"
++           " not small compared with the internal energy; the solution may be affected\n");
++  if(s->out){
++    fprintf(s->out,"# end of step %" ITGFORMAT ": ALLSD/|ALLIE| %.6e, final factor %.6e\n",
++            istep,ratio,s->c);
++    fclose(s->out);
++  }
++  SFREE(s->du);SFREE(s->y);
++  if(s->md){SFREE(s->md);}
++  if(s->mu){SFREE(s->mu);}
++  memset(s,0,sizeof(*s));
++}
+diff --git a/src/stabilize.h b/src/stabilize.h
+new file mode 100644
+index 0000000..8f656c1
+--- /dev/null
++++ b/src/stabilize.h
+@@ -0,0 +1,32 @@
++/* Automatic stabilization of nonlinear static steps (Abaqus *STATIC, STABILIZE),
++   GPL-2.0-or-later.  Viscous forces F_v = c M* v, M* the consistent mass
++   matrix with unit density, v = (u - u_start)/dt, are added to the static
++   equilibrium equations: K + (c/dt) M* on the left, -F_v on the right. */
++#ifndef STABILIZE_H
++#define STABILIZE_H
++#include <stdio.h>
++typedef struct{
++  ITG active,adaptive,have_factor,from_previous,mass_ready,first_done;
++  ITG attempts,iterations,increments,n,nz;
++  double fraction,factor,tol,c,cinit,c0,tper,allsd,allie,vfmax,vfratio;
++  double *md,*mu,*du,*y;
++  FILE *out;
++}Stabilize;
++void FORTRAN(stabilizeconfig,(ITG *step,ITG *on,double *fraction,double *factor,
++                              double *tol,ITG *cont));
++void stabilize_begin(Stabilize *s,ITG istep,ITG nmethod,ITG idrct,ITG iexpl,
++                     ITG ithermal,ITG ntie,ITG mortar,double tper,ITG n,ITG nz,
++                     char *jobnamec);
++void stabilize_unit_density(ITG nmat,ITG ntmat_,double **rhcon,ITG **nrhcon);
++void stabilize_set_mass(Stabilize *s,double *md,double *mu,double *kdiag);
++void stabilize_lhs(Stabilize *s,double *ad,double *au,ITG nzs2,ITG nasym,
++                   double dtime);
++void stabilize_rhs(Stabilize *s,double *b,double *u,double *uini,ITG *nactdof,
++                   ITG mt,ITG nk,double dtime,ITG *jq,ITG *irow,ITG solved);
++void stabilize_attempt(Stabilize *s,ITG icutb);
++void stabilize_accept(Stabilize *s,ITG istep,ITG iinc,double steptime,
++                      double dtime,double *u,double *uini,ITG *nactdof,ITG mt,
++                      ITG nk,double *f,double *fini,double *fext,ITG *jq,
++                      ITG *irow,ITG iit);
++void stabilize_end(Stabilize *s,ITG istep);
++#endif
+diff --git a/src/statics.f b/src/statics.f
+index 03d95ab..fd086cf 100644
+--- a/src/statics.f
++++ b/src/statics.f
+@@ -38,6 +38,7 @@
+       implicit none
+ !
+       logical timereset,riks,relaxation,relaxparam
++      logical stabdefault
+ !
+       character*1 inpc(*)
+       character*20 labmpc(*),solver
+@@ -48,10 +49,12 @@
+      &  iline,ipol,inl,ipoinp(2,*),inp(3,*),ithermal(*),ics(*),iexpl,
+      &  istartset(*),iendset(*),ialset(*),ipompc(*),nodempc(3,*),
+      &  nmpc,nmpc_,ikmpc(*),ilmpc(*),mpcfree,nset,mcs,ipoinpc(0:*),
+-     &  nef,iaxial,nelcon(2,*),nmat,ier,stopnode,stopdof,relaxsteps
++     &  nef,iaxial,nelcon(2,*),nmat,ier,stopnode,stopdof,relaxsteps,
++     &  stabon,stabcont,ios
+ !
+       real*8 tinc,tper,tmin,tmax,cs(17,*),coefmpc(*),ttime,tincf,
+-     &  stopvalue,relaxalpha,relaxratio
++     &  stopvalue,relaxalpha,relaxratio,stabfrac,stabfac,stabtol,
++     &  stabzero
+ !
+       idrct=0
+       tmin=0.d0
+@@ -59,6 +62,18 @@
+       timereset=.false.
+       riks=.false.
+       call riksstopconfig(0,0,0.d0)
++!
++!     automatic stabilization (Abaqus STABILIZE), off unless requested
++!
++      stabon=0
++      stabcont=0
++      stabfrac=2.d-4
++      stabfac=0.d0
++      stabtol=-1.d0
++      stabzero=0.d0
++      stabdefault=.true.
++      call stabilizeconfig(istep,stabon,stabfrac,stabfac,stabzero,
++     &     stabcont)
+       relaxation=.false.
+       relaxparam=.false.
+       relaxalpha=0.8d0
+@@ -106,6 +121,28 @@
+             idrct=1
+          elseif(textpart(i).eq.'RIKS') then
+             riks=.true.
++         elseif(textpart(i)(1:9).eq.'STABILIZE') then
++            stabon=1
++            if(textpart(i)(10:10).eq.'=') then
++               read(textpart(i)(11:30),'(f20.0)',iostat=ios) stabfrac
++               if(ios.ne.0) goto 930
++               stabdefault=.false.
++            endif
++         elseif(textpart(i)(1:7).eq.'FACTOR=') then
++            read(textpart(i)(8:27),'(f20.0)',iostat=ios) stabfac
++            if(ios.ne.0) goto 930
++         elseif(textpart(i)(1:8).eq.'ALLSDTOL') then
++            stabtol=0.05d0
++            if(textpart(i)(9:9).eq.'=') then
++               read(textpart(i)(10:29),'(f20.0)',iostat=ios) stabtol
++               if((ios.ne.0).or.(stabtol.lt.0.d0)) goto 930
++            endif
++         elseif(textpart(i)(1:9).eq.'CONTINUE=') then
++            if(textpart(i)(10:12).eq.'YES') then
++               stabcont=1
++            elseif(textpart(i)(10:11).ne.'NO') then
++               goto 930
++            endif
+          elseif(textpart(i).eq.'RELAXATION') then
+             relaxation=.true.
+          elseif(textpart(i)(1:6).eq.'ALPHA=') then
+@@ -134,6 +171,12 @@
+          endif
+       enddo
+ !
++      if((stabon.eq.1).and.relaxation) then
++         write(*,*) '*ERROR: STABILIZE and RELAXATION',
++     &        ' are incompatible'
++         ier=1
++         return
++      endif
+       if(relaxparam.and..not.relaxation) goto 920
+       if(relaxation) then
+         if(riks) then
+@@ -146,6 +189,31 @@
+         iperturb(1)=max(2,iperturb(1))
+         call relaxconfig(1,relaxalpha,relaxratio,relaxsteps)
+       endif
++!
++      if((stabon.eq.0).and.((stabfac.ne.0.d0).or.
++     &   (stabtol.ge.0.d0).or.(stabcont.ne.0))) then
++         write(*,*) '*ERROR reading *STATIC: FACTOR, ALLSDTOL and'
++         write(*,*) '       CONTINUE require STABILIZE'
++         ier=1
++         return
++      endif
++      if(stabon.eq.1) then
++         if(riks) then
++            write(*,*) '*ERROR: STABILIZE and RIKS are incompatible'
++            ier=1
++            return
++         endif
++         if((stabfrac.le.0.d0).or.(stabfac.lt.0.d0)) goto 930
++         if(stabtol.lt.0.d0) then
++            if(stabdefault.and.(stabfac.eq.0.d0)) then
++               stabtol=0.05d0
++            else
++               stabtol=0.d0
++            endif
++         endif
++         call stabilizeconfig(istep,stabon,stabfrac,stabfac,stabtol,
++     &        stabcont)
++      endif
+ !
+       if(riks) then
+         if(idrct.eq.1) then
+@@ -333,6 +401,11 @@ c            tmin=1.d-5
+      &  ' RATIO > 0 and STEPS > 0, only with RELAXATION'
+       ier=1
+       return
++ 930  write(*,*) '*ERROR reading *STATIC: invalid STABILIZE, FACTOR,'
++      write(*,*) '       ALLSDTOL or CONTINUE value'
++      call inputerror(inpc,ipoinpc,iline,
++     &"*STATIC%",ier)
++      return
+  910  write(*,*) '*ERROR: RIKS displacement stop requires',
+      &  ' a node, DOF 1-3 and displacement value'
+       ier=1
+-- 
+2.43.0
+

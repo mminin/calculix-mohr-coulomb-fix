@@ -1,0 +1,17 @@
+W2500_D500_k01_eps0_f1e-4_R50-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W2500_D500_k01_eps0_f1e-4_R50_rel0007/job.inp 2.682780396e-01 1 1e-3 1000 1e-2 6
+W3000_D500_blair_eps0_f1e-4_R50-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W3000_D500_blair_eps0_f1e-4_R50_rel0007/job.inp 2.682780396e-01 1 1e-3 1000 1e-2 6
+W3000_D500_k01_eps0_f1e-4_R50-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W3000_D500_k01_eps0_f1e-4_R50_rel0007/job.inp 2.682780396e-01 1 1e-3 1000 1e-2 6
+W3000_D300_blair_eps0_f1e-4_R50-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W3000_D300_blair_eps0_f1e-4_R50_rel0007/job.inp 2.771526635e-01 1 1e-3 1000 1e-2 4
+W3000_D300_k01_eps0_f1e-4_R50-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W3000_D300_k01_eps0_f1e-4_R50_rel0007/job.inp 2.771526635e-01 1 1e-3 1000 1e-2 4
+W2000_D100_k033_eps1.5e-5_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W2000_D100_k033_eps1.5e-5_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-3 1000 1e-2 2
+W2000_D100_blair_eps0_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W2000_D100_blair_eps0_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-3 1000 1e-2 2
+W2000_D100_blair_eps1.5e-5_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W2000_D100_blair_eps1.5e-5_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-3 1000 1e-2 2
+W2000_D100_blair_eps5e-5_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W2000_D100_blair_eps5e-5_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-3 1000 1e-2 2
+W1000_D200_k01_eps5e-5_f1e-6_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D200_k01_eps5e-5_f1e-6_R50_wk_rel0007/job.inp 2.807956061e-01 1 1e-3 1000 1e-2 2
+W1000_D100_k01_eps1.5e-5_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D100_k01_eps1.5e-5_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-3 1000 1e-2 2
+W1000_D100_k01_eps5e-5_f1e-6_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D100_k01_eps5e-5_f1e-6_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-3 1000 1e-2 2
+W1000_D100_k033_eps1.5e-5_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D100_k033_eps1.5e-5_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-3 1000 1e-2 2
+W1000_D200_blair_eps5e-5_f1e-6_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D200_blair_eps5e-5_f1e-6_R50_wk_rel0007/job.inp 2.807956061e-01 1 1e-3 1000 1e-2 2
+W1000_D200_k01_eps1.5e-5_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D200_k01_eps1.5e-5_f1e-4_R50_wk_rel0007/job.inp 2.807956061e-01 1 1e-3 1000 1e-2 2
+W1000_D200_k033_eps5e-5_f1e-4_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D200_k033_eps5e-5_f1e-4_R50_wk_rel0007/job.inp 2.807956061e-01 1 1e-3 1000 1e-2 2
+W800_D200_h10_k033_f1e-6_cut_psi15_R50_wk-h1e6 ~/work/ccx_rel0007_20261125/rerun_failed/W800_D200_h10_k033_f1e-6_cut_psi15_R50_wk_rel0007/job.inp 2.807956061e-01 1 1e-3 1000 1e-2 2

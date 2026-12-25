@@ -1,0 +1,127 @@
+From 79b524421c0ff3ebe8036beb488a0c0d0f61443f Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Fri, 27 Nov 2026 17:50:00 -0800
+Subject: [PATCH] Preserve accepted Riks direction across native restarts
+
+Opt in with CCX_RIKS_DIRECTION_OUT and CCX_RIKS_DIRECTION_IN to carry the
+last accepted displacement direction across checkpointed continuation.
+Without it, a restarted descending branch initializes toward positive
+load and can reverse its displacement path. The native restart retains
+material history and equilibrium; the companion file carries orientation.
+Validate DOF identity, accepted displacement and finite nonzero direction;
+remap reordered equations and reject incompatible or malformed inputs.
+Use one Riks step per resumed process and pair the companion file with
+the native restart from the same successfully completed step.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+diff --git a/src/riks.h b/src/riks.h
+--- a/src/riks.h
++++ b/src/riks.h
+@@ -1,9 +1,11 @@
+ /* Cylindrical arc-length continuation, GPL-2.0-or-later. */
+ #ifndef CCX_RIKS_H
+ #define CCX_RIKS_H
++#include <stdint.h>
++#include <string.h>
+ 
+ typedef struct {
+-  ITG active,n,nforce,nload,nbody,predictor_set,failed,distributed,reference_ready;
++  ITG active,n,nforce,nload,nbody,predictor_set,failed,distributed,reference_ready,direction_loaded;
+   ITG stop_node,stop_dof,stop_direction,stop_interpolated,stopped;
+   double stop_value;
+   double factor,accepted_factor,arc,max_factor,stiffness,previous_dlambda;
+@@ -28,6 +30,77 @@
+   double *value=calloc((size_t)n,sizeof(double));
+   if(value==NULL) riks_error("cannot allocate continuation vectors");
+   return value;
++}
++
++/* Optional direction transport for checkpointed continuation.
++   The native restart carries equilibrium/history; this file carries only
++   branch orientation and verifies the associated free-displacement state. */
++typedef struct {ITG id;double previous,value;} RiksDirectionRecord;
++static int riks_direction_compare(const void *a,const void *b){
++  ITG x=((const RiksDirectionRecord*)a)->id,y=((const RiksDirectionRecord*)b)->id;
++  return (x>y)-(x<y);
++}
++static void riks_restore_direction(Riks *r,const double *initial,
++                                    const ITG *inverse,ITG mt){
++  const char *path;char magic[8];uint64_t n;uint32_t width;ITG i;
++  ITG *ids;double *previous,*value;RiksDirectionRecord *records;
++  FILE *file;long double norm2=0.;
++  if(r->direction_loaded) return;
++  r->direction_loaded=1;path=getenv("CCX_RIKS_DIRECTION_IN");
++  if(!path||!*path) return;
++  file=fopen(path,"rb");if(!file) riks_error("cannot open continuation direction input");
++  if(fread(magic,1,8,file)!=8||memcmp(magic,"CCXDIR2",8)!=0||
++     fread(&n,sizeof(n),1,file)!=1||fread(&width,sizeof(width),1,file)!=1||
++     n!=(uint64_t)r->n||width!=sizeof(ITG))
++    riks_error("incompatible continuation direction header");
++  ids=malloc((size_t)r->n*sizeof(ITG));previous=riks_array(r->n);value=riks_array(r->n);
++  records=malloc((size_t)r->n*sizeof(RiksDirectionRecord));
++  if(!ids||!records) riks_error("cannot allocate continuation direction input");
++  if(fread(ids,sizeof(ITG),(size_t)r->n,file)!=(size_t)r->n||
++     fread(previous,sizeof(double),(size_t)r->n,file)!=(size_t)r->n||
++     fread(value,sizeof(double),(size_t)r->n,file)!=(size_t)r->n||fgetc(file)!=EOF)
++    riks_error("truncated or extended continuation direction input");
++  fclose(file);
++  for(i=0;i<r->n;i++){
++    if(!isfinite(previous[i])||!isfinite(value[i]))
++      riks_error("nonfinite continuation direction input");
++    records[i].id=ids[i];records[i].previous=previous[i];records[i].value=value[i];
++  }
++  qsort(records,(size_t)r->n,sizeof(*records),riks_direction_compare);
++  for(i=1;i<r->n;i++) if(records[i].id==records[i-1].id)
++    riks_error("duplicate continuation direction DOF");
++  for(i=0;i<r->n;i++){
++    RiksDirectionRecord key={0},*record;key.id=inverse[i];
++    record=bsearch(&key,records,(size_t)r->n,sizeof(*records),riks_direction_compare);
++    if(!record) riks_error("continuation direction DOFs changed");
++    if(!isfinite(initial[inverse[i]])||
++       fabs(initial[inverse[i]]-record->value)>1.e-10*fmax(1.,fabs(record->value)))
++      riks_error("continuation direction does not match restart displacement");
++    r->previous[i]=record->previous;
++    if(inverse[i]%mt>=1&&inverse[i]%mt<=3)
++      norm2+=(long double)record->previous*record->previous;
++  }
++  if(!isfinite(norm2)||norm2<=0.) riks_error("zero continuation direction");
++  free(ids);free(previous);free(value);free(records);
++  printf(" RIKS restored accepted continuation direction\n");
++}
++static void riks_store_direction(Riks *r,const double *u,const ITG *inverse){
++  const char *path=getenv("CCX_RIKS_DIRECTION_OUT");char temporary[1024];
++  uint64_t n=(uint64_t)r->n;uint32_t width=sizeof(ITG);ITG i;FILE *file;double *value;
++  if(!path||!*path) return;
++  if(snprintf(temporary,sizeof(temporary),"%s.tmp",path)>=(int)sizeof(temporary))
++    riks_error("continuation direction path too long");
++  value=riks_array(r->n);for(i=0;i<r->n;i++) value[i]=u[inverse[i]];
++  file=fopen(temporary,"wb");if(!file) riks_error("cannot open continuation direction output");
++  if(fwrite("CCXDIR2",1,8,file)!=8||fwrite(&n,sizeof(n),1,file)!=1||
++     fwrite(&width,sizeof(width),1,file)!=1||
++     fwrite(inverse,sizeof(ITG),(size_t)r->n,file)!=(size_t)r->n||
++     fwrite(r->previous,sizeof(double),(size_t)r->n,file)!=(size_t)r->n||
++     fwrite(value,sizeof(double),(size_t)r->n,file)!=(size_t)r->n)
++    riks_error("cannot write continuation direction output");
++  if(fclose(file)!=0||rename(temporary,path)!=0)
++    riks_error("cannot finish continuation direction output");
++  free(value);
+ }
+ 
+ static void riks_init(Riks *r,ITG n,ITG nforce,ITG nload,ITG nbody,double max_factor,
+@@ -112,6 +185,7 @@
+ static void riks_displacement(Riks *r,const double *u,const double *initial,
+                               const ITG *inverse,ITG mt){
+   ITG i,id,dof;
++  riks_restore_direction(r,initial,inverse,mt);
+   for(i=0;i<r->n;i++){
+     id=inverse[i];dof=id%mt;
+     r->weight[i]=(dof>=1&&dof<=3)?1.:0.;
+@@ -202,6 +276,7 @@
+   if(fabs(sqrt(riks_dot(r,r->increment,r->increment))-r->arc)>
+      1.e-7*fmax(r->arc,1.e-20)) riks_error("accepted state violates the arc constraint");
+   for(i=0;i<r->n;i++) r->previous[i]=r->increment[i];
++  riks_store_direction(r,u,inverse);
+   if(delta*r->previous_dlambda<0.)
+     printf(" RIKS load-factor turning point near %.12g\n",r->factor);
+   r->previous_dlambda=delta;

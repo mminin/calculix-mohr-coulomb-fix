@@ -1,0 +1,297 @@
+From 2f7efcaa9250b43911e57a9e15ddbe0276d3f1f8 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Tue, 24 Nov 2026 14:00:24 -0700
+Subject: [PATCH] mohrcoulomb.f: return to the apex with the full six-plane
+ flow cone
+
+Use the trace equation to solve for the sum of the nonnegative multipliers. Check the complete convex flow cone rather than requiring one particular three-plane representation. Solve the piecewise linear cohesion table segment by segment, preserve the existing PEEQ rule, and return the consistent hardening tangent. Inadmissible returns still request a cutback.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/mohrcoulomb.f | 265 ++++++++++++++++------------------------------
+ 1 file changed, 93 insertions(+), 172 deletions(-)
+
+diff --git a/src/mohrcoulomb.f b/src/mohrcoulomb.f
+index 2fd8ba6..06a8612 100644
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -613,179 +613,12 @@ c      write(*,*) 'mohrcoulomb ',iel,iint,iregion
+         endif
+       else
+ !     
+-!     region IV
+-!     
+-        iloop=0
+-        dlambdar(1)=0.d0
+-        dlambdar(2)=0.d0
+-        dlambdar(3)=0.d0
+-        do
+-          iloop=iloop+1
+-          ep=epini+dm*(dlambdar(1)+dlambdar(2)+dlambdar(3))
+-          call ident(xiso,ep,niso,id)
+-          if(id.eq.0) then
+-            fiso=yiso(1)
+-            dfiso=0.d0
+-          elseif(id.eq.niso) then
+-            fiso=yiso(niso)
+-            dfiso=0.d0
+-          else
+-            dfiso=(yiso(id+1)-yiso(id))/(xiso(id+1)-xiso(id))
+-            fiso=yiso(id)+dfiso*(ep-xiso(id))
+-          endif
+-!     
+-!     setting up the 3x3 equation system: right hand side
+-!     
+-          hr(1)=xk*(sb(1)-dlambdar(1)*s1(1)-dlambdar(2)*s2(1)
+-     &         -dlambdar(3)*s6(1))
+-     &         -(sb(3)-dlambdar(1)*s1(3)-dlambdar(2)*s2(3)
+-     &         -dlambdar(3)*s6(3))
+-     &         -dk*fiso
+-          hr(2)=xk*(sb(2)-dlambdar(1)*s1(2)-dlambdar(2)*s2(2)
+-     &         -dlambdar(3)*s6(2))
+-     &         -(sb(3)-dlambdar(1)*s1(3)-dlambdar(2)*s2(3)
+-     &         -dlambdar(3)*s6(3))
+-     &         -dk*fiso
+-          hr(3)=xk*(sb(1)-dlambdar(1)*s1(1)-dlambdar(2)*s2(1)
+-     &         -dlambdar(3)*s6(1))
+-     &         -(sb(2)-dlambdar(1)*s1(2)-dlambdar(2)*s2(2)
+-     &         -dlambdar(3)*s6(2))
+-     &         -dk*fiso
+-!     
+-!     setting up the 3x3 equation system: left hand side
+-!     
+-          dhr(1,1)=-xk*s1(1)+s1(3)-dk*dm*dfiso
+-          dhr(1,2)=-xk*s2(1)+s2(3)-dk*dm*dfiso
+-          dhr(1,3)=-xk*s6(1)+s6(3)-dk*dm*dfiso
+-          dhr(2,1)=-xk*s1(2)+s1(3)-dk*dm*dfiso
+-          dhr(2,2)=-xk*s2(2)+s2(3)-dk*dm*dfiso
+-          dhr(2,3)=-xk*s6(2)+s6(3)-dk*dm*dfiso
+-          dhr(3,1)=-xk*s1(1)+s1(2)-dk*dm*dfiso
+-          dhr(3,2)=-xk*s2(1)+s2(2)-dk*dm*dfiso
+-          dhr(3,3)=-xk*s6(1)+s6(2)-dk*dm*dfiso
+-!     
+-          det=dhr(1,1)*(dhr(2,2)*dhr(3,3)-dhr(2,3)*dhr(3,2))
+-     &         -dhr(1,2)*(dhr(2,1)*dhr(3,3)-dhr(2,3)*dhr(3,1))
+-     &         +dhr(1,3)*(dhr(2,1)*dhr(3,2)-dhr(2,2)*dhr(3,1))
+-!     
+-!     solving the system
+-!     
+-          ddlambdar(1)=-(hr(1)*(dhr(2,2)*dhr(3,3)-dhr(2,3)*dhr(3,2))
+-     &         -dhr(1,2)*(hr(2)*dhr(3,3)-dhr(2,3)*hr(3))
+-     &         +dhr(1,3)*(hr(2)*dhr(3,2)-dhr(2,2)*hr(3)))/det
+-          ddlambdar(2)=-(dhr(1,1)*(hr(2)*dhr(3,3)-dhr(2,3)*hr(3))
+-     &         -hr(1)*(dhr(2,1)*dhr(3,3)-dhr(2,3)*dhr(3,1))
+-     &         +dhr(1,3)*(dhr(2,1)*hr(3)-hr(2)*dhr(3,1)))/det
+-          ddlambdar(3)=-(dhr(1,1)*(dhr(2,2)*hr(3)-hr(2)*dhr(3,2))
+-     &         -dhr(1,2)*(dhr(2,1)*hr(3)-hr(2)*dhr(3,1))
+-     &         +hr(1)*(dhr(2,1)*dhr(3,2)-dhr(2,2)*dhr(3,1)))/det
+-!     
+-          if(((dabs(ddlambdar(1)).lt.1.d-10).or.
+-     &         (dabs(ddlambdar(1)).lt.1.d-4*dlambdar(1))).and.
+-     &         ((dabs(ddlambdar(2)).lt.1.d-10).or.
+-     &         (dabs(ddlambdar(2)).lt.1.d-4*dlambdar(2))).and.
+-     &         ((dabs(ddlambdar(3)).lt.1.d-10).or.
+-     &         (dabs(ddlambdar(3)).lt.1.d-4*dlambdar(3)))) exit
+-!     
+-          dlambdar(1)=dlambdar(1)+ddlambdar(1)
+-          dlambdar(2)=dlambdar(2)+ddlambdar(2)
+-          dlambdar(3)=dlambdar(3)+ddlambdar(3)
+-!     
+-          if((iloop.gt.15).or.(dlambdar(1).le.-1.d-10).or.
+-     &       (dlambdar(2).le.-1.d-10).or.(dlambdar(3).le.-1.d-10)) then
+-            pnewdt=0.25d0
+-            return
+-          endif
+-        enddo
+-        dlambdar(1)=max(dlambdar(1),0.d0)
+-        dlambdar(2)=max(dlambdar(2),0.d0)
+-        dlambdar(3)=max(dlambdar(3),0.d0)
+-!     
+-!     calculate the stress at C
+-!     
+-        do i=1,3
+-          sc(i)=sb(i)
+-     &         -dlambdar(1)*s1(i)-dlambdar(2)*s2(i)-dlambdar(3)*s6(i)
+-        enddo
+-        do i=4,6
+-          sc(i)=0.d0
+-        enddo
+-!     
+-        if(icmd.ne.3) then
+-!     
+-!     calculate the tangent stiffness matrix
+-!     
+-          a1(1)=xk
+-          a1(2)=0.d0
+-          a1(3)=-1.d0
+-          a2(1)=0.d0
+-          a2(2)=xk
+-          a2(3)=-1.d0
+-          a6(1)=xk
+-          a6(2)=-1.d0
+-          a6(3)=0.d0
+-          tracea=xk-1.d0
+-          do i=1,3
+-            da1(i)=um2*a1(i)+al*tracea
+-            da2(i)=um2*a2(i)+al*tracea
+-            da6(i)=um2*a6(i)+al*tracea
+-          enddo
+-!     
+-!     setting up lhs matrix a(*,*)
+-!     
+-          a(1,1)=a1(1)*s1(1)+a1(2)*s1(2)+a1(3)*s1(3)+dk*dm*dfiso
+-          a(1,2)=a1(1)*s2(1)+a1(2)*s2(2)+a1(3)*s2(3)+dk*dm*dfiso
+-          a(1,3)=a1(1)*s6(1)+a1(2)*s6(2)+a1(3)*s6(3)+dk*dm*dfiso
+-          a(2,1)=a2(1)*s1(1)+a2(2)*s1(2)+a2(3)*s1(3)+dk*dm*dfiso
+-          a(2,2)=a2(1)*s2(1)+a2(2)*s2(2)+a2(3)*s2(3)+dk*dm*dfiso
+-          a(2,3)=a2(1)*s6(1)+a2(2)*s6(2)+a2(3)*s6(3)+dk*dm*dfiso
+-          a(3,1)=a6(1)*s1(1)+a6(2)*s1(2)+a6(3)*s1(3)+dk*dm*dfiso
+-          a(3,2)=a6(1)*s2(1)+a6(2)*s2(2)+a6(3)*s2(3)+dk*dm*dfiso
+-          a(3,3)=a6(1)*s6(1)+a6(2)*s6(2)+a6(3)*s6(3)+dk*dm*dfiso
+-!     
+-!     inverting the matrix -> b(*,*)
+-!     
+-          det=a(1,1)*(a(2,2)*a(3,3)-a(2,3)*a(3,2))
+-     &         -a(1,2)*(a(2,1)*a(3,3)-a(2,3)*a(3,1))
+-     &         +a(1,3)*(a(2,1)*a(3,2)-a(2,2)*a(3,1))
+-          b(1,1)=(a(2,2)*a(3,3)-a(3,2)*a(2,3))/det
+-          b(1,2)=-(a(1,2)*a(3,3)-a(3,2)*a(1,3))/det
+-          b(1,3)=(a(1,2)*a(2,3)-a(2,2)*a(1,3))/det
+-          b(2,1)=-(a(2,1)*a(3,3)-a(3,1)*a(2,3))/det
+-          b(2,2)=(a(1,1)*a(3,3)-a(3,1)*a(1,3))/det
+-          b(2,3)=-(a(1,1)*a(2,3)-a(2,1)*a(1,3))/det
+-          b(3,1)=(a(2,1)*a(3,2)-a(3,1)*a(2,2))/det
+-          b(3,2)=-(a(1,1)*a(3,2)-a(3,1)*a(1,2))/det
+-          b(3,3)=(a(1,1)*a(2,2)-a(2,1)*a(1,2))/det
+-!     
+-          do i=1,3
+-            do j=1,3
+-              stiff(i,j)=al-b(1,1)*s1(i)*da1(j)
+-     &             -b(1,2)*s1(i)*da2(j)
+-     &             -b(1,3)*s1(i)*da6(j)
+-     &             -b(2,1)*s2(i)*da1(j)
+-     &             -b(2,2)*s2(i)*da2(j)
+-     &             -b(2,3)*s2(i)*da6(j)
+-     &             -b(3,1)*s6(i)*da1(j)
+-     &             -b(3,2)*s6(i)*da2(j)
+-     &             -b(3,3)*s6(i)*da6(j)
+-            enddo
+-            stiff(i,i)=stiff(i,i)+um2
+-          enddo
+-          do i=1,3
+-            do j=4,6
+-              stiff(i,j)=0.d0
+-              stiff(j,i)=0.d0
+-            enddo
+-          enddo
+-          do i=4,6
+-            do j=4,6
+-              stiff(i,j)=0.d0
+-            enddo
+-          enddo
+-        endif
++!     region IV: full apex flow cone
++!
++        call mc_apex_return(xk,xm,ee,un,dm,epini,xiso,yiso,
++     &       niso,sb,sc,ep,stiff,icmd,pnewdt,ier)
++        if(ier.ne.0) return
+       endif
+-!     
+ !
+ !     shear terms of the tangent in principal axes:
+ !     um*(sc(i)-sc(j))/(sb(i)-sb(j)).  For equal trial eigenvalues
+@@ -1015,3 +848,91 @@ c          write(*,*) (elas(i),i=16,21)
+ !     
+       return
+       end
++
++      subroutine mc_apex_return(xk,xm,ee,un,dm,epini,xiso,yiso,
++     &     niso,sb,sc,ep,dsde,icmd,pnewdt,ier)
++!
++!     Full six-plane apex return. Let dl be the sum of all six
++!     nonnegative multipliers. The trace of the flow rule gives
++!       p_trial-K*(xm-1)*dl = 2*sqrt(xk)*c(epini+dm*dl)/(xk-1).
++!     Solve on each segment of the piecewise linear cohesion table.
++!     No particular three-plane representation is needed: the convex
++!     hull of permutations of (xm,0,-1) consists exactly of vectors
++!     with trace xm-1, largest entry <= xm and smallest entry >= -1.
++!     These bounds enforce the complete apex flow cone.
++!
++      implicit none
++      integer niso,icmd,id,j,i,k,ier
++      real*8 xk,xm,ee,un,dm,epini,xiso(niso),yiso(niso),sb(3),
++     &     sc(6),ep,dsde(6,6),pnewdt,bulk,um2,af,ptrial,
++     &     left,right,cohesion,slope,denom,dl,lower,apex,
++     &     dep(3),tol,coefficient
++!
++      ier=1
++      bulk=ee/(3.d0*(1.d0-2.d0*un))
++      um2=ee/(1.d0+un)
++      af=2.d0*dsqrt(xk)/(xk-1.d0)
++      ptrial=(sb(1)+sb(2)+sb(3))/3.d0
++      call ident(xiso,epini,niso,id)
++      left=epini
++      do j=id,niso
++        if(j.eq.0) then
++          cohesion=yiso(1)
++          slope=0.d0
++        elseif(j.eq.niso) then
++          cohesion=yiso(niso)
++          slope=0.d0
++        else
++          slope=(yiso(j+1)-yiso(j))/(xiso(j+1)-xiso(j))
++          cohesion=yiso(j)+slope*(left-xiso(j))
++        endif
++        lower=(left-epini)/dm
++        denom=bulk*(xm-1.d0)+af*dm*slope
++        if(denom.ne.0.d0) then
++          dl=lower+(ptrial-bulk*(xm-1.d0)*lower
++     &         -af*cohesion)/denom
++          right=huge(1.d0)
++          if(j.lt.niso) right=(xiso(j+1)-epini)/dm
++          if((dl.ge.lower).and.(dl.le.right)) then
++            apex=af*(cohesion+slope*dm*(dl-lower))
++            do i=1,3
++              dep(i)=(sb(i)-ptrial)/um2
++     &             +(ptrial-apex)/(3.d0*bulk)
++            enddo
++            tol=1.d-10*max(dl,dabs(dep(1)),dabs(dep(3)),
++     &           1.d-20)
++            if((dep(1).le.xm*dl+tol).and.
++     &           (dep(3).ge.-dl-tol)) then
++              ep=epini+dm*dl
++              do i=1,3
++                sc(i)=apex
++              enddo
++              do i=4,6
++                sc(i)=0.d0
++              enddo
++              if(icmd.ne.3) then
++                coefficient=bulk*af*dm*slope/denom
++                do i=1,6
++                  do k=1,6
++                    dsde(i,k)=0.d0
++                  enddo
++                enddo
++                do i=1,3
++                  do k=1,3
++                    dsde(i,k)=coefficient
++                  enddo
++                enddo
++              endif
++              ier=0
++              return
++            endif
++          endif
++        endif
++        if(j.lt.niso) left=xiso(j+1)
++      enddo
++!
++!     No admissible root (including zero-dilation hydrostatic tension).
++!
++      pnewdt=0.25d0
++      return
++      end
+-- 
+2.43.0
+

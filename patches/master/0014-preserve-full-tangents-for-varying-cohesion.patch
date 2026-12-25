@@ -1,0 +1,83 @@
+From f5c57aa7aec5d7e5c32dbeaf1fbb53e5b481af88 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 26 Nov 2026 11:26:26 -0700
+Subject: [PATCH] Preserve full Mohr-Coulomb tangents for varying cohesion
+
+Associated flow does not guarantee a symmetric derivative for extended cutoff/softening laws. Preserve computed skew for every material return and select the existing full small-strain assembler for nonconstant cohesion tables as well as non-associated flow. Stress returns and history definitions are unchanged.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/mohrcoulomb.f | 11 +++++++++--
+ src/nonlingeo.c   | 14 +++++++++++---
+ 2 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/mohrcoulomb.f b/src/mohrcoulomb.f
+index dd53134..44d1868 100644
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -63,7 +63,8 @@
+      &     s1xs2(3),s6xs1(3),dlambda,ddlambda,dlambda2(2),ddlambda2(2),
+      &     h,dh,h2(2),dh2(2,2),dk,dm,det,dlambda6(2),ddlambda6(2),
+      &     h6(2),dh6(2,2),dlambdar(3),ddlambdar(3),hr(3),dhr(3,3),
+-     &     a(3,3),b(3,3),a1(3),da2(3),t(6,6),dum(6,6),dum1,ya(3,3,3,3)
++     &     a(3,3),b(3,3),a1(3),da2(3),t(6,6),dum(6,6),dum1,
++     &     ya(3,3,3,3),skewtol
+ !     
+       real*8 sbtol,skew(15)
+ !
+@@ -778,13 +779,19 @@ c              dsde(i,j)=dsde(i,j)+t(i,k)*dum(k,j)
+         enddo
+ !     
+ !     Preserve the antisymmetric part before packing the symmetric part.
++!     Do not infer symmetry from the flow angles: a cohesion-dependent
++!     extended surface can have a nonsymmetric tangent at associated flow.
+ !
++        skewtol=64.d0*epsilon(1.d0)*max(ee,maxval(dabs(dsde)))
+         n=0
+         do j=2,6
+           do i=1,j-1
+             n=n+1
+-            if(xm.ne.xk) skew(n)=
++            skew(n)=
+      &           (dsde(i,j)-dsde(j,i))/2.d0
++!           Suppress only roundoff from symmetric tensor rotations.
++            if((xm.eq.xk).and.(dabs(skew(n)).le.skewtol))
++     &        skew(n)=0.d0
+           enddo
+         enddo
+ !
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 8d4a530..2efc515 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -431,9 +431,11 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   
+   /* allocating a field for the stiffness matrix */
+   
+-  /* Small-strain non-associated M-C needs its full material Jacobian.
+-     Scan active continuum materials, including temperature table rows.
+-     The comparison switch retains the old symmetric solve for diagnosis. */
++  /* Preserve the full small-strain M-C Jacobian for non-associated flow
++     and varying cohesion tables. Extended cutoff/softening laws can be
++     nonsymmetric even when the flow angles coincide. Scan all temperature
++     rows; constant-cohesion associated materials retain their existing path.
++     The comparison switch retains the symmetric solve for diagnosis. */
+   if(((*nmethod==1)||((*nmethod==4)&&(*iexpl<=1)))&&
+      (iperturb[1]==0)&&
+      !(getenv("CCX_MC_SYMMETRIC_TANGENT")&&
+@@ -447,6 +449,12 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+           mcbase=(*ncmat_+1)*(*ntmat_)*mcimat+(*ncmat_+1)*mct;
+           if(elcon[mcbase+3]!=elcon[mcbase+4]) mc_asym=1;
+         }
++        for(mct=0;mct<nplicon[(*ntmat_+1)*mcimat];mct++){
++          ITG mcp,mcn=nplicon[(*ntmat_+1)*mcimat+mct+1];
++          ITG mcb=(2**npmat_+1)*(*ntmat_*mcimat+mct);
++          for(mcp=1;mcp<mcn;mcp++)
++            if(plicon[mcb+2*mcp+1]!=plicon[mcb+1]) mc_asym=1;
++        }
+       }
+     }
+   }
+-- 
+2.43.0
+

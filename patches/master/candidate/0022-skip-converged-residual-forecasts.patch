@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Sat, 28 Nov 2026 11:06:00 -0800
+Subject: [PATCH] Skip satisfied residual channels in the convergence forecast
+
+A residual already within its active convergence tolerance can increase
+slightly while the displacement or temperature correction still iterates.
+The logarithmic predictor then extrapolates backwards to a tolerance it
+has already reached and can request a premature cutback. Skip prediction
+for satisfied channels, using the same current tolerance as acceptance.
+Retain the independent correction criteria, unresolved-channel forecast,
+divergence checks and iteration/cutback limits.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+diff --git a/src/checkconvergence.c b/src/checkconvergence.c
+--- a/src/checkconvergence.c
++++ b/src/checkconvergence.c
+@@ -798,13 +798,16 @@
+     }
+ 	
+     /* check for too slow convergence */
++
++    /* Do not extrapolate a residual channel already within its current
++       tolerance while another channel or the solution correction iterates. */
+ 	
+     if((*iit>=ir)||((*mortar==1)&&(*iit==itf2f))){
+-      if(*ithermal!=2){
++      if((*ithermal!=2)&&(ram[0]>c1[0]*qam[0])){
+ 	iest1=(ITG)ceil(*iit+log(ran*qam[0]/(ram[0]))/
+ 			log(ram[0]/(ram1[0])));
+       }
+-      if(*ithermal>1){
++      if((*ithermal>1)&&(ram[1]>c1[1]*qam[1])){
+ 	iest2=(ITG)ceil(*iit+log(ran*qam[1]/(ram[1]))/
+ 			log(ram[1]/(ram1[1])));
+       }

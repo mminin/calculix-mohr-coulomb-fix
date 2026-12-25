@@ -1,0 +1,73 @@
+From 29c60e39fc059eb2ac8a4360bc1173047ae3d1aa Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 15 Dec 2026 04:43:21 +0000
+Subject: [PATCH] Use serial triangular solves with MT factorization
+
+Repeated solves of the same healthy matrix and RHS found intermittent
+large backward errors in FrontMtx_MT_solve. Alternating serial solves of
+the identical factors remained accurate. Keep parallel factorization and
+use the serial triangular solve for structural and radiation systems.
+
+Build-time candidate 0027 is required by --mt, including --forecast --mt.
+The default series remains unchanged. Issue 029.
+---
+ src/spooles.c | 36 ++++++------------------------------
+ 1 file changed, 6 insertions(+), 30 deletions(-)
+
+diff --git a/src/spooles.c b/src/spooles.c
+index 85d5a82..a5c2f0d 100644
+--- a/src/spooles.c
++++ b/src/spooles.c
+@@ -785,21 +785,9 @@ void spooles_solve(double *b, ITG *neq)
+ 		}
+ 	}
+ 
+-#ifdef USE_MT
+-	//	printf(" Using up to %d cpu(s) for spooles.\n\n", num_cpus);
+-	if (num_cpus > 1 && pfi.solvemap != NULL) {
+-		/* do not use the multithreaded solver unless
+-		 * we have multiple threads - avoid the
+-		 * locking overhead
+-		 */
+-		mtxX=fsolve_MT(&pfi, mtxB);
+-	} else {
+-		mtxX=fsolve(&pfi, mtxB);
+-	}
+-#else
+-	//	printf(" Using 1 cpu for spooles.\n\n");
+-	mtxX=fsolve(&pfi, mtxB);
+-#endif
++/* Keep parallel factorization. MT triangular solves intermittently
++           violate the original equations for unchanged factors/RHS (issue 029). */
++        mtxX=fsolve(&pfi, mtxB);
+ 
+ 	/* convert the result back to Calculix representation */
+ 	{
+@@ -1127,21 +1115,9 @@ void spooles_solve_rad(double *b, ITG *neq)
+ 		}
+ 	}
+ 
+-#ifdef USE_MT
+-	//	printf(" Using up to %d cpu(s) for spooles.\n\n", num_cpus);
+-	if (num_cpus > 1) {
+-		/* do not use the multithreaded solver unless
+-		 * we have multiple threads - avoid the
+-		 * locking overhead
+-		 */
+-		mtxX=fsolve_MT(&pfj, mtxB);
+-	} else {
+-		mtxX=fsolve(&pfj, mtxB);
+-	}
+-#else
+-	//	printf(" Using 1 cpu for spooles.\n\n");
+-	mtxX=fsolve(&pfj, mtxB);
+-#endif
++/* Keep parallel factorization. MT triangular solves intermittently
++           violate the original equations for unchanged factors/RHS (issue 029). */
++        mtxX=fsolve(&pfj, mtxB);
+ 
+ 	/* convert the result back to Calculix representation */
+ 	{
+-- 
+2.43.0
+

@@ -1,0 +1,53 @@
+** Issue 023: *STATIC,RELAXATION past a limit load.
+** One unit C3D8 in simple shear; all normal strains held. Perfectly plastic MC,
+** phi=30, psi=0, c=1: no dilation, so no normal stress builds up and the shear
+** strength is exactly c*cos(phi)=0.8660254. The shear force ramps to 1.0.
+** Expected: increments settle below 0.866, then attempts fail, cut back and the
+** step stops with exit 201; nothing above 0.866 is accepted.
+*NODE,NSET=Nall
+1, 0, 0, 0
+2, 1, 0, 0
+3, 1, 1, 0
+4, 0, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 1, 1, 1
+8, 0, 1, 1
+*ELEMENT,TYPE=C3D8,ELSET=Eall
+1,1,2,3,4,5,6,7,8
+*NSET,NSET=Top
+5,6,7,8
+*MATERIAL,NAME=MC
+*ELASTIC
+1000.,0.25
+*MOHR COULOMB
+30.,0.
+*MOHR COULOMB HARDENING
+1.,0.
+1.,1.
+*SOLID SECTION,ELSET=Eall,MATERIAL=MC
+*BOUNDARY
+Nall,2,3,0.
+1,1,1,0.
+2,1,1,0.
+3,1,1,0.
+4,1,1,0.
+*EQUATION
+2
+6,1,1.,5,1,-1.
+*EQUATION
+2
+7,1,1.,5,1,-1.
+*EQUATION
+2
+8,1,1.,5,1,-1.
+*STEP,INC=1000
+*STATIC,RELAXATION,STEPS=20000
+0.1,1.,1e-3,0.1
+*CLOAD
+5,1,1.0
+*NODE PRINT,NSET=Top
+U
+*EL PRINT,ELSET=Eall
+S,PEEQ
+*END STEP

@@ -1,0 +1,1050 @@
+From 520d1b449e9a481039ed71f6fc49baf4e188b39d Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Tue, 24 Nov 2026 14:19:29 -0700
+Subject: [PATCH] Preserve and assemble the non-associated Mohr-Coulomb tangent
+
+Append the 15 independent skew components to the integration-point tangent cache, preserving the existing symmetric and thermal entries. Carry the skew contribution through the continuum element and MPC assembly into the existing unsymmetric solver. Activate the asymmetric static path only when a non-associated material has nonzero tangent skew; associated-only models retain the symmetric path. CCX_MC_SYMMETRIC_TANGENT=1 selects the old path for diagnosis.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/arpack.c                 |  2 +-
+ src/arpackbu.c               |  2 +-
+ src/arpackcs.c               |  2 +-
+ src/calcstabletimeincvol.f   |  2 +-
+ src/complexfreq.c            |  2 +-
+ src/dyna.c                   |  2 +-
+ src/e_c3d.f                  | 63 +++++++++++++++++++++++++++++++++---
+ src/e_c3d_cs_se.f            |  4 +--
+ src/e_c3d_duds.f             |  4 +--
+ src/e_c3d_se.f               |  4 +--
+ src/e_c3d_th.f               |  2 +-
+ src/e_c3d_u.f                |  2 +-
+ src/e_c3d_u1.f               |  2 +-
+ src/e_c3d_us3.f              |  2 +-
+ src/e_c3d_us45.f             |  2 +-
+ src/e_corio.f                |  2 +-
+ src/e_damp.f                 |  2 +-
+ src/electromagnetics.c       |  2 +-
+ src/linstatic.c              |  2 +-
+ src/mafillcorio.f            |  2 +-
+ src/mafilldm.f               |  2 +-
+ src/mafilldmss.f             |  2 +-
+ src/mafillem.f               |  2 +-
+ src/mafillsm.f               |  2 +-
+ src/mafillsmas.f             | 40 +++++++++++++++++++++--
+ src/mafillsmasmain.c         | 21 ++----------
+ src/mafillsmcs.f             |  2 +-
+ src/mafillsmcsas.f           |  2 +-
+ src/mafillsmcsse.f           |  4 +--
+ src/mafillsmduds.f           |  4 +--
+ src/mafillsmse.f             |  4 +--
+ src/materialdata_me.f        |  2 +-
+ src/materialdata_th.f        |  2 +-
+ src/mohrcoulomb.f            | 28 +++++++++++++++-
+ src/nonlingeo.c              | 39 ++++++++++++++++++++--
+ src/objective_shapeener_dx.f |  2 +-
+ src/resultsmech.f            | 14 +++++++-
+ src/resultsmech_matrix.f     |  2 +-
+ src/resultsmech_se.f         |  4 +--
+ src/resultsmech_u.f          |  2 +-
+ src/resultsmech_u1.f         |  2 +-
+ src/resultsmech_us3.f        |  2 +-
+ src/resultsmech_us45.f       |  2 +-
+ src/resultstherm.f           |  2 +-
+ src/sensi_coor.c             |  2 +-
+ src/sensi_orien.c            |  4 +--
+ src/steadystate.c            |  4 +--
+ src/thermmodel.f             |  2 +-
+ src/us3_sub.f                |  2 +-
+ 49 files changed, 227 insertions(+), 82 deletions(-)
+
+diff --git a/src/arpack.c b/src/arpack.c
+index 768ccb8..4163508 100644
+--- a/src/arpack.c
++++ b/src/arpack.c
+@@ -380,7 +380,7 @@ void arpack(double *co, ITG *nk, ITG **konp, ITG **ipkonp, char **lakonp,
+ 
+   /* allocating a field for the stiffness matrix */
+ 
+-  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+ 
+   iout=-1;
+   NNEW(v,double,mt**nk);
+diff --git a/src/arpackbu.c b/src/arpackbu.c
+index 661b26a..d22d887 100644
+--- a/src/arpackbu.c
++++ b/src/arpackbu.c
+@@ -141,7 +141,7 @@ void arpackbu(double *co, ITG *nk, ITG *kon, ITG *ipkon, char *lakon,
+ 
+   /* allocating a field for the stiffness matrix */
+ 
+-  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+ 
+   NNEW(v,double,mt**nk);
+   NNEW(fn,double,mt**nk);
+diff --git a/src/arpackcs.c b/src/arpackcs.c
+index f8c187b..7a80a07 100644
+--- a/src/arpackcs.c
++++ b/src/arpackcs.c
+@@ -394,7 +394,7 @@ void arpackcs(double *co, ITG *nk, ITG **konp, ITG **ipkonp, char **lakonp,
+   
+   /* allocating a field for the stiffness matrix */
+   
+-  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+   
+   iout=-1;
+   NNEW(v,double,mt**nk);
+diff --git a/src/calcstabletimeincvol.f b/src/calcstabletimeincvol.f
+index bbcfde9..9ff3419 100644
+--- a/src/calcstabletimeincvol.f
++++ b/src/calcstabletimeincvol.f
+@@ -68,7 +68,7 @@
+      &     alcon(0:6,ntmat_,*),coords(3),orab(7,*),rho,alzero(*),
+      &     t0l,t1l,elconloc(ncmat_),eth(6),plicon(0:2*npmat_,ntmat_,*),
+      &     plkcon(0:2*npmat_,ntmat_,*),plconloc(802),dtime,
+-     &     xstiff(27,mi(1),*),elcon(0:ncmat_,ntmat_,*),aa,bb,cc,
++     &     xstiff(42,mi(1),*),elcon(0:ncmat_,ntmat_,*),aa,bb,cc,
+      &     t0(*),t1(*),shp(4,20),vold(0:mi(2),*),tt,
+      &     e,un,wavspd,xi,et,ze,weight,co(3,*),xl(3,20),xsj,
+      &     xl2(3,9),xsj2(3),xs2(3,7),shp2(7,9),hmin,area,
+diff --git a/src/complexfreq.c b/src/complexfreq.c
+index f686fd8..b7c4167 100644
+--- a/src/complexfreq.c
++++ b/src/complexfreq.c
+@@ -142,7 +142,7 @@ void complexfreq(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,ITG
+     kmin=0;kmax=3;
+   }
+ 
+-  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+ 
+   dtime=*tinc;
+ 
+diff --git a/src/dyna.c b/src/dyna.c
+index 3795c5c..85c856b 100644
+--- a/src/dyna.c
++++ b/src/dyna.c
+@@ -711,7 +711,7 @@ void dyna(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,ITG *ne,
+     RENEW(eme,double,6*mi[0]**ne);
+     RENEW(sti,double,6*mi[0]**ne);
+ 
+-    //      RENEW(xstiff,double,(long long)27*mi[0]**ne);
++    //      RENEW(xstiff,double,(long long)42*mi[0]**ne);
+     if(*nener==1) RENEW(ener,double,2*mi[0]**ne);
+   }
+ 
+diff --git a/src/e_c3d.f b/src/e_c3d.f
+index 30487f5..afe1175 100644
+--- a/src/e_c3d.f
++++ b/src/e_c3d.f
+@@ -95,7 +95,7 @@
+      &     sume,factorm,factore,alp,elconloc(ncmat_),eth(6),
+      &     weight,coords(3),dmass,xl1(3,9),term,clearini(3,9,*),
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
++     &     xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
+      &     sax(60,60),ffax(60),gs(8,4),a,stress(6),stre(3,3),
+      &     pslavsurf(3,*),pmastsurf(6,*),xmass,xsjmass,shpmass(4,20),
+      &     shpjmass(4,20),smscalel,smfactor,shptil(4,20),aute(*),
+@@ -880,6 +880,15 @@ c     mortar end
+           enddo
+         endif
+ !     
++!     Material skew contribution only: all symmetric terms were already
++!     assembled by mafillsm. Skip mass, hourglass and external load terms.
++!
++        if(nasym.eq.2) then
++          call mc_skew_element(nope,shpj,weight,
++     &         xstiff(28,kk,nelem),s)
++          cycle
++        endif
++!
+ !     determination of the stiffness, and/or mass and/or
+ !     buckling matrix
+ !     
+@@ -2222,10 +2231,11 @@ c     Bernhardi end
+      &       ((lakonl(7:7).eq.'A').or.(lakonl(7:7).eq.'S').or.
+      &       (lakonl(7:7).eq.'E'))) then
+           do i=1,60
+-            do j=i,60
++            do j=1,60
++              if((nasym.ne.2).and.(j.lt.i)) cycle
+               k=abs(iperm(i))
+               l=abs(iperm(j))
+-              if(k.gt.l) then
++              if((k.gt.l).and.(nasym.ne.2)) then
+                 m=k
+                 k=l
+                 l=m
+@@ -2234,7 +2244,8 @@ c     Bernhardi end
+             enddo
+           enddo
+           do i=1,60
+-            do j=i,60
++            do j=1,60
++              if((nasym.ne.2).and.(j.lt.i)) cycle
+               s(i,j)=s(i,j)+sax(i,j)
+             enddo
+           enddo
+@@ -2375,3 +2386,47 @@ c     &       (nope.eq.15).or.(nope.eq.11)) then
+ !     
+       return
+       end
++
++      subroutine mc_skew_element(nope,shpj,weight,skew,s)
++!
++!     B^T (C-C^T)/2 B, using engineering shear strains and global axes.
++!     This is added to the symmetric matrix by the asymmetric assembler.
++!
++      implicit none
++      integer nope,iv(3,3),i,j,k,l,ii,jj,n,row,col
++      real*8 shpj(4,20),weight,skew(15),s(60,60),c(6,6),cb(6),v
++      if(maxval(dabs(skew)).eq.0.d0) return
++      iv=reshape((/1,4,5,4,2,6,5,6,3/),(/3,3/))
++      c=0.d0
++      n=0
++      do j=2,6
++        do i=1,j-1
++          n=n+1
++          c(i,j)=skew(n)
++          c(j,i)=-skew(n)
++        enddo
++      enddo
++      do jj=1,nope
++        do j=1,3
++          col=3*(jj-1)+j
++          cb=0.d0
++          do i=1,6
++            do l=1,3
++              cb(i)=cb(i)+c(i,iv(j,l))*shpj(l,jj)
++            enddo
++          enddo
++          do ii=1,jj
++            do i=1,3
++              row=3*(ii-1)+i
++              if(row.ge.col) cycle
++              v=0.d0
++              do k=1,3
++                v=v+cb(iv(i,k))*shpj(k,ii)*weight
++              enddo
++              s(row,col)=s(row,col)+v
++              s(col,row)=s(col,row)-v
++            enddo
++          enddo
++        enddo
++      enddo
++      end
+diff --git a/src/e_c3d_cs_se.f b/src/e_c3d_cs_se.f
+index 5807fcc..f79481f 100644
+--- a/src/e_c3d_cs_se.f
++++ b/src/e_c3d_cs_se.f
+@@ -84,10 +84,10 @@
+      &     sume,factorm,factore,alp,elconloc(ncmat_),eth(6),
+      &     weight,coords(3),dmass,xl1(3,9),term,clearini(3,9,*),
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
++     &     xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
+      &     sax(60,60),ffax(60),gs(8,4),a,stress(6),stre(3,3),
+      &     pslavsurf(3,*),pmastsurf(6,*),distmin,s0(60,60),xdesi(3,*),
+-     &     ds1(60,60),ff0(60),dfl(20,120),dxstiff(27,mi(1),ne,*),
++     &     ds1(60,60),ff0(60),dfl(20,120),dxstiff(42,mi(1),ne,*),
+      &     vl(0:mi(2),52),v(0:mi(2),*),doubleglob(*)
+ !     
+       include "gauss.f"
+diff --git a/src/e_c3d_duds.f b/src/e_c3d_duds.f
+index fc5e596..8c0846c 100644
+--- a/src/e_c3d_duds.f
++++ b/src/e_c3d_duds.f
+@@ -87,10 +87,10 @@
+      &     sume,factorm,factore,alp,elconloc(ncmat_),eth(6),
+      &     weight,coords(3),dmass,xl1(3,9),term,clearini(3,9,*),
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
++     &     xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
+      &     sax(60,60),ffax(60),gs(8,4),a,stress(6),stre(3,3),
+      &     pslavsurf(3,*),pmastsurf(6,*),distmin,s0(60,60),xdesi(3,*),
+-     &     ds1(60,60),dxstiff(27,mi(1),ne,*),doubleglob(*),
++     &     ds1(60,60),dxstiff(42,mi(1),ne,*),doubleglob(*),
+      &     dudsl(0:mi(2),20),v(0:mi(2),*),dfl2(20,20,60),duds(ndesi,*)
+ !     
+       include "gauss.f"
+diff --git a/src/e_c3d_se.f b/src/e_c3d_se.f
+index 438a9e2..3745b47 100644
+--- a/src/e_c3d_se.f
++++ b/src/e_c3d_se.f
+@@ -84,10 +84,10 @@
+      &  sume,factorm,factore,alp,elconloc(ncmat_),eth(6),doubleglob(*),
+      &  weight,coords(3),dmass,xl1(3,9),term,clearini(3,9,*),
+      &  plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &  xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
++     &  xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,tvar(2),
+      &  sax(60,60),ffax(60),gs(8,4),a,stress(6),stre(3,3),
+      &  pslavsurf(3,*),pmastsurf(6,*),distmin,s0(60,60),xdesi(3,*),
+-     &  ds1(60,60),ff0(60),dfl(20,60),dxstiff(27,mi(1),ne,*),
++     &  ds1(60,60),ff0(60),dfl(20,60),dxstiff(42,mi(1),ne,*),
+      &  vl(0:mi(2),20),v(0:mi(2),*),sigmak
+ !
+       include "gauss.f"
+diff --git a/src/e_c3d_th.f b/src/e_c3d_th.f
+index c1c1315..2680112 100644
+--- a/src/e_c3d_th.f
++++ b/src/e_c3d_th.f
+@@ -60,7 +60,7 @@
+      &  iemchange,kon(*),mortar,nplicon(0:ntmat_,*),indexe,igauss,
+      &  iponoeln(*),inoeln(2,*),nstate_,network,ipobody(2,*),ibody(3,*)
+ !
+-      real*8 co(3,*),xl(3,20),shp(4,20),xstiff(27,mi(1),*),
++      real*8 co(3,*),xl(3,20),shp(4,20),xstiff(42,mi(1),*),
+      &  s(60,60),w(3,3),ff(60),shpj(4,20),sinktemp,xs2(3,7),
+      &  rhcon(0:1,ntmat_,*),dxsj2,temp,press,xloadold(2,*),
+      &  orab(7,*),t0(*),t1(*),coords(3),c1,c2,reltime,prop(*),
+diff --git a/src/e_c3d_u.f b/src/e_c3d_u.f
+index 356bf36..414a32e 100644
+--- a/src/e_c3d_u.f
++++ b/src/e_c3d_u.f
+@@ -71,7 +71,7 @@
+      &     sm(60,60),sti(6,mi(1),*),stx(6,mi(1),*),t0l,t1l,coefmpc(*),
+      &     thicke(mi(3),*),doubleglob(*),dl,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,
++     &     xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,
+      &     a,xi11,xi12,xi22,xk,e1(3),offset1,offset2,y1,y2,y3,z1,z2,z3,
+      &     elcon(0:ncmat_,ntmat_,*)
+ !     
+diff --git a/src/e_c3d_u1.f b/src/e_c3d_u1.f
+index c7b3f6f..1585637 100644
+--- a/src/e_c3d_u1.f
++++ b/src/e_c3d_u1.f
+@@ -239,7 +239,7 @@
+      &  sm(60,60),sti(6,mi(1),*),stx(6,mi(1),*),t0l,t1l,coefmpc(*),
+      &  stiff(21),thicke(mi(3),*),doubleglob(*),dl,e2(3),e3(3),
+      &  plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &  xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,tmg(12,12),
++     &  xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,tmg(12,12),
+      &  a,xi11,xi12,xi22,xk,e1(3),offset1,offset2,y1,y2,y3,z1,z2,z3,
+      &  sg(12,12),elcon(0:ncmat_,ntmat_,*),smg(12,12),dxl(3),detj
+ !
+diff --git a/src/e_c3d_us3.f b/src/e_c3d_us3.f
+index 8e29fa3..500ce70 100644
+--- a/src/e_c3d_us3.f
++++ b/src/e_c3d_us3.f
+@@ -239,7 +239,7 @@
+      &     sm(60,60),sti(6,mi(1),*),stx(6,mi(1),*),t0l,t1l,coefmpc(*),
+      &     stiff(21),thicke(mi(3),*),doubleglob(*),dl,e2(3),e3(3),h,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,xg(3,3),
++     &     xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,xg(3,3),
+      &     x(3,3),Ds(2,2),Qs(2,2),Qin(3,3),Dm(3,3),Db(3,3),Dc(3,3),
+      &     Kp(18,18),Km(18,18),tmg(18,18),Kshell(18,18),dett,dettt,
+      &     Mshell(18,18),Dmi(3,3),Dbi(3,3),Dsi(2,2),di,gpthick(3,2),
+diff --git a/src/e_c3d_us45.f b/src/e_c3d_us45.f
+index 64ae15e..9717add 100644
+--- a/src/e_c3d_us45.f
++++ b/src/e_c3d_us45.f
+@@ -226,7 +226,7 @@
+      &  sm(60,60),sti(6,mi(1),*),stx(6,mi(1),*),t0l,t1l,coefmpc(*),
+      &  stiff(21),thicke(mi(3),*),doubleglob(*),dl,e2(3),e3(3),
+      &  plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &  xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,tmg(24,24),
++     &  xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,tmg(24,24),
+      &  a,xi11,xi12,xi22,xk,e1(3),offset1,offset2,y1,y2,y3,z1,z2,z3,
+      &  sg(24,24), h, Dm(3,3),q1,Nrs(4), dNr(4), dNs(4),x(4,3), xc(3),
+      &  Jm(2,2), xg(4,3), invJm(2,2), detinvJm, detJm, dNx(4), dNy(4),
+diff --git a/src/e_corio.f b/src/e_corio.f
+index 513ac8c..36cb40c 100644
+--- a/src/e_corio.f
++++ b/src/e_corio.f
+@@ -70,7 +70,7 @@
+      &  weight,coords(3),dmass,xl1(3,8),term
+ !
+       real*8 plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &  xstiff(27,mi(1),*),plconloc(802),dtime,ttime,time,
++     &  xstiff(42,mi(1),*),plconloc(802),dtime,ttime,time,
+      &  sax(60,60),ffax(60),gs(8,4),a
+ !
+       data iflag /3/
+diff --git a/src/e_damp.f b/src/e_damp.f
+index e9d9662..26138fa 100644
+--- a/src/e_damp.f
++++ b/src/e_damp.f
+@@ -50,7 +50,7 @@
+      &     elconloc(ncmat_)
+ !     
+       real*8 plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),dtime,ttime,time
++     &     xstiff(42,mi(1),*),dtime,ttime,time
+ !     
+       imat=ielmat(1,nelem)
+ !     
+diff --git a/src/electromagnetics.c b/src/electromagnetics.c
+index a81474e..c1fcf3b 100644
+--- a/src/electromagnetics.c
++++ b/src/electromagnetics.c
+@@ -239,7 +239,7 @@ void electromagnetics(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,
+   
+   /* allocating a field for the stiffness matrix */
+   
+-  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+   
+   /* allocating force fields */
+   
+diff --git a/src/linstatic.c b/src/linstatic.c
+index 7b246fd..278a73b 100644
+--- a/src/linstatic.c
++++ b/src/linstatic.c
+@@ -331,7 +331,7 @@ void linstatic(double *co,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 
+   /* allocating a field for the stiffness matrix */
+ 
+-  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+ 
+   /* for a *STATIC,PERTURBATION analysis with submodel boundary
+      conditions from a *FREQUENCY analysis iperturb[0]=1 has to be
+diff --git a/src/mafillcorio.f b/src/mafillcorio.f
+index 0bf3eb9..c8d21db 100644
+--- a/src/mafillcorio.f
++++ b/src/mafillcorio.f
+@@ -56,7 +56,7 @@
+      &  alcon(0:6,ntmat_,*),alzero(*),orab(7,*),xbody(7,*),cgr(4,*)
+ !
+       real*8 plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &  xstiff(27,mi(1),*)
++     &  xstiff(42,mi(1),*)
+ !
+       real*8 om,value,dtime,ttime,time
+ !
+diff --git a/src/mafilldm.f b/src/mafilldm.f
+index 53095bb..5d8cb03 100644
+--- a/src/mafilldm.f
++++ b/src/mafilldm.f
+@@ -58,7 +58,7 @@
+      &  elcon(0:ncmat_,ntmat_,*),rhcon(0:1,ntmat_,*),stiff(21),
+      &  alcon(0:6,ntmat_,*),alzero(*),orab(7,*),xbody(7,*),cgr(4,*),
+      &  plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &  xstiff(27,mi(1),*),om,value,dtime,ttime,time,elconloc(ncmat_),
++     &  xstiff(42,mi(1),*),om,value,dtime,ttime,time,elconloc(ncmat_),
+      &  xl(3,20),springarea(2,*),pslavsurf(3,*),reltime,pmastsurf(6,*)
+ !
+       i0=0
+diff --git a/src/mafilldmss.f b/src/mafilldmss.f
+index 5ce08ff..811a777 100644
+--- a/src/mafilldmss.f
++++ b/src/mafilldmss.f
+@@ -69,7 +69,7 @@
+      &     xstate(nstate_,mi(1),*),xstateini(nstate_,mi(1),*),
+      &     alzero(*),orab(7,*),xbody(7,*),cgr(4,*),
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),veold(0:mi(2),*),om,value,dtime,ttime,
++     &     xstiff(42,mi(1),*),veold(0:mi(2),*),om,value,dtime,ttime,
+      &     time,thicke(mi(3),*),doubleglob(*),clearini(3,9,*),damping,
+      &     pslavsurf(3,*),pmastsurf(6,*),freq,stiff(21),dacon(*),
+      &     aut(1)
+diff --git a/src/mafillem.f b/src/mafillem.f
+index 0e9e66c..48b6510 100644
+--- a/src/mafillem.f
++++ b/src/mafillem.f
+@@ -74,7 +74,7 @@
+      &  xstate(nstate_,mi(1),*),xstateini(nstate_,mi(1),*),
+      &  shcon(0:3,ntmat_,*),alzero(*),orab(7,*),xbody(7,*),cgr(4,*),
+      &  plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &  xstiff(27,mi(1),*),veold(0:mi(2),*),om,valu2,value,dtime,ttime,
++     &  xstiff(42,mi(1),*),veold(0:mi(2),*),om,valu2,value,dtime,ttime,
+      &  time,thicke(mi(3),*),doubleglob(*),h0(3,*),st(60,60),smt(60,60),
+      &  pslavsurf(3,*),pmastsurf(6,*),clearini(3,9,*),prop(*)
+ !
+diff --git a/src/mafillsm.f b/src/mafillsm.f
+index ca6e8c2..475271d 100644
+--- a/src/mafillsm.f
++++ b/src/mafillsm.f
+@@ -75,7 +75,7 @@
+      &     xstate(nstate_,mi(1),*),xstateini(nstate_,mi(1),*),
+      &     shcon(0:3,ntmat_,*),alzero(*),orab(7,*),xbody(7,*),cgr(4,*),
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),veold(0:mi(2),*),om,valu2,value,dtime,
++     &     xstiff(42,mi(1),*),veold(0:mi(2),*),om,valu2,value,dtime,
+      &     time,thicke(mi(3),*),doubleglob(*),clearini(3,9,*),ttime,
+      &     pslavsurf(3,*),pmastsurf(6,*),smscale(*),aut(*),val,
+      &     aute(96)
+diff --git a/src/mafillsmas.f b/src/mafillsmas.f
+index c15d4e6..2470896 100644
+--- a/src/mafillsmas.f
++++ b/src/mafillsmas.f
+@@ -40,6 +40,7 @@
+ !     
+       implicit none
+ !     
++      integer mcpass,imatmc,ilmc
+       integer mass(2),stiffness,buckling,rhsi,coriolis
+ !     
+       character*8 lakon(*)
+@@ -74,7 +75,7 @@
+      &     xstate(nstate_,mi(1),*),xstateini(nstate_,mi(1),*),
+      &     springarea(2,*),thicke(mi(3),*),clearini(3,9,*),prop(*),
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),veold(0:mi(2),*),doubleglob(*),
++     &     xstiff(42,mi(1),*),veold(0:mi(2),*),doubleglob(*),
+      &     om,dtime,ttime,time,pslavsurf(3,*),pmastsurf(6,*),
+      &     aut1(1)
+ !     
+@@ -103,7 +104,9 @@
+         do i=neam,nebm
+ !     
+           if(ipkon(i).lt.0) cycle
+-          if(lakon(i)(1:2).ne.'ES') cycle
++          indexe=ipkon(i)
++          mcpass=1
++          if(lakon(i)(1:2).eq.'ES') then
+           indexe=ipkon(i)
+           read(lakon(i)(8:8),'(i1)') nope
+           nope=nope+1
+@@ -116,6 +119,37 @@
+             cycle
+           endif
+ !     
++          elseif((lakon(i)(1:1).eq.'C').and.
++     &           (nmethod.eq.1).and.(iperturb(2).eq.0)) then
++            mcpass=0
++            do ilmc=1,mi(3)
++              imatmc=ielmat(ilmc,i)
++              if(imatmc.le.0) cycle
++              if(nelcon(1,imatmc).eq.-53) mcpass=2
++            enddo
++            if(mcpass.ne.2) cycle
++            if(maxval(dabs(xstiff(28:42,1:mi(1),i)))
++     &           .eq.0.d0) cycle
++            if(lakon(i)(4:5).eq.'20') then
++              nope=20
++            elseif(lakon(i)(4:5).eq.'10') then
++              nope=10
++            elseif(lakon(i)(4:5).eq.'15') then
++              nope=15
++            elseif(lakon(i)(4:4).eq.'8') then
++              nope=8
++              if(lakon(i)(5:5).eq.'I') nope=11
++            elseif(lakon(i)(4:4).eq.'4') then
++              nope=4
++            elseif(lakon(i)(4:4).eq.'6') then
++              nope=6
++            else
++              cycle
++            endif
++          else
++            cycle
++          endif
++!
+           call e_c3d(co,kon,lakon(i),p1,p2,om,bodyf,nbody,s,sm,ff,i,
+      &         nmethod,elcon,nelcon,rhcon,nrhcon,alcon,nalcon,
+      &         alzero,ielmat,ielorien,norien,orab,ntmat_,
+@@ -127,7 +161,7 @@
+      &         reltime,ipompc,nodempc,coefmpc,nmpc,ikmpc,ilmpc,veold,
+      &         springarea,nstate_,xstateini,xstate,ne0,ipkon,thicke,
+      &         integerglob,
+-     &         doubleglob,tieset,istartset,iendset,ialset,ntie,nasym,
++     &         doubleglob,tieset,istartset,iendset,ialset,ntie,mcpass,
+      &         pslavsurf,pmastsurf,mortar,clearini,ielprop,prop,kscale,
+      &         smscale(1),mscalmethod,
+      &         set,nset,islavquadel,aut1,irowt1,jqt1,
+diff --git a/src/mafillsmasmain.c b/src/mafillsmasmain.c
+index 37b62a3..544af75 100644
+--- a/src/mafillsmasmain.c
++++ b/src/mafillsmasmain.c
+@@ -145,26 +145,9 @@ void mafillsmasmain(double *co,ITG *nk,ITG *kon,ITG *ipkon,char *lakon,ITG *ne,
+   NNEW(neaparm,ITG,num_cpus);
+   NNEW(nebparm,ITG,num_cpus);
+ 
+-  if(nec>0){
++  /* Both continuum material skew and contact friction contributions. */
++  elementcpuload(neaparm,nebparm,ne,ipkon,&num_cpus);
+ 
+-    /* contact elements */
+-    
+-    elementcpuload(neaparm,nebparm,&nec,&ipkon[*ne0],&num_cpus);
+-
+-    for(i=0;i<num_cpus;i++){
+-      neaparm[i]+=(*ne0);
+-      nebparm[i]+=(*ne0);
+-    }
+-  }else{
+-
+-    /* no contact elements */
+-    
+-    for(i=0;i<num_cpus;i++){
+-      neaparm[i]=(*ne0)+1;
+-      nebparm[i]=(*ne0);
+-    }
+-  }
+-    
+   /* determining the element bounds in each thread 
+      asymmetric thermal contributions*/
+     
+diff --git a/src/mafillsmcs.f b/src/mafillsmcs.f
+index 18f3c56..a54271e 100644
+--- a/src/mafillsmcs.f
++++ b/src/mafillsmcs.f
+@@ -71,7 +71,7 @@
+      &     alcon(0:6,ntmat_,*),cs(18,*),alzero(*),orab(7,*),reltime,
+      &     springarea(2,*),plicon(0:2*npmat_,ntmat_,*),smscale(*),
+      &     plkcon(0:2*npmat_,ntmat_,*),thicke(mi(3),*),doubleglob(*),
+-     &     xstiff(27,mi(1),*),pi,theta,ti,tr,veold(0:mi(2),*),om,valu2,
++     &     xstiff(42,mi(1),*),pi,theta,ti,tr,veold(0:mi(2),*),om,valu2,
+      &     value,dtime,walue,walu2,time,ttime,clearini(3,9,*),val,
+      &     pslavsurf(3,*),pmastsurf(6,*),aut(1),dd,pmastload(3,*)
+ !
+diff --git a/src/mafillsmcsas.f b/src/mafillsmcsas.f
+index 09e92b9..5e7eda9 100644
+--- a/src/mafillsmcsas.f
++++ b/src/mafillsmcsas.f
+@@ -71,7 +71,7 @@
+      &     alcon(0:6,ntmat_,*),cs(18,*),alzero(*),orab(7,*),reltime,
+      &     springarea(2,*),plicon(0:2*npmat_,ntmat_,*),prop(*),
+      &     plkcon(0:2*npmat_,ntmat_,*),thicke(mi(3),*),doubleglob(*),
+-     &     xstiff(27,mi(1),*),pi,theta,ti,tr,veold(0:mi(2),*),om,
++     &     xstiff(42,mi(1),*),pi,theta,ti,tr,veold(0:mi(2),*),om,
+      &     xstate(nstate_,mi(1),*),xstateini(nstate_,mi(1),*),
+      &     value,dtime,walue,time,ttime,clearini(3,9,*),
+      &     pslavsurf(3,*),pmastsurf(6,*),aut(1)
+diff --git a/src/mafillsmcsse.f b/src/mafillsmcsse.f
+index c324717..d23c6bc 100644
+--- a/src/mafillsmcsse.f
++++ b/src/mafillsmcsse.f
+@@ -61,11 +61,11 @@
+      &  physcon(*),prop(*),xstate(nstate_,mi(1),*),xcos,xsin,
+      &  xstateini(nstate_,mi(1),*),alzero(*),orab(7,*),valuer,
+      &  xbody(7,*),cgr(4,*),plicon(0:2*npmat_,ntmat_,*),
+-     &  plkcon(0:2*npmat_,ntmat_,*),xstiff(27,mi(1),*),cs(18,*),
++     &  plkcon(0:2*npmat_,ntmat_,*),xstiff(42,mi(1),*),cs(18,*),
+      &  veold(0:mi(2),*),om,dtime,ttime,time,thicke(mi(3),*),
+      &  doubleglob(*),clearini(3,9,*),pslavsurf(3,*),valuei,
+      &  pmastsurf(6,*),distmin,dfl(20,120),waluer,waluei,
+-     &  df(*),dxstiff(27,mi(1),ne,*),v(0:mi(2),*)
++     &  df(*),dxstiff(42,mi(1),ne,*),v(0:mi(2),*)
+ !
+ !
+ !
+diff --git a/src/mafillsmduds.f b/src/mafillsmduds.f
+index 6e4a2cf..f5239c5 100644
+--- a/src/mafillsmduds.f
++++ b/src/mafillsmduds.f
+@@ -60,11 +60,11 @@
+      &  physcon(*),prop(*),xstate(nstate_,mi(1),*),
+      &  xstateini(nstate_,mi(1),*),alzero(*),orab(7,*),
+      &  xbody(7,*),cgr(4,*),plicon(0:2*npmat_,ntmat_,*),
+-     &  plkcon(0:2*npmat_,ntmat_,*),xstiff(27,mi(1),*),
++     &  plkcon(0:2*npmat_,ntmat_,*),xstiff(42,mi(1),*),
+      &  veold(0:mi(2),*),om,dtime,ttime,time,thicke(mi(3),*),
+      &  doubleglob(*),clearini(3,9,*),pslavsurf(3,*),
+      &  pmastsurf(6,*),distmin,dfl2(20,20,60),
+-     &  df2(*),dxstiff(27,mi(1),ne,*),v(0:mi(2),*),duds(neq(1),*)
++     &  df2(*),dxstiff(42,mi(1),ne,*),v(0:mi(2),*),duds(neq(1),*)
+ !
+ !
+ !
+diff --git a/src/mafillsmse.f b/src/mafillsmse.f
+index 699b222..369d675 100644
+--- a/src/mafillsmse.f
++++ b/src/mafillsmse.f
+@@ -59,11 +59,11 @@
+      &  physcon(*),prop(*),xstate(nstate_,mi(1),*),sigmak,
+      &  xstateini(nstate_,mi(1),*),alzero(*),orab(7,*),
+      &  xbody(7,*),cgr(4,*),plicon(0:2*npmat_,ntmat_,*),
+-     &  plkcon(0:2*npmat_,ntmat_,*),xstiff(27,mi(1),*),
++     &  plkcon(0:2*npmat_,ntmat_,*),xstiff(42,mi(1),*),
+      &  veold(0:mi(2),*),om,dtime,ttime,time,thicke(mi(3),*),
+      &  doubleglob(*),clearini(3,9,*),pslavsurf(3,*),
+      &  pmastsurf(6,*),distmin,dfl(20,60),
+-     &  df(*),dxstiff(27,mi(1),ne,*),v(0:mi(2),*)
++     &  df(*),dxstiff(42,mi(1),ne,*),v(0:mi(2),*)
+ !
+       kflag=2
+       i0=0
+diff --git a/src/materialdata_me.f b/src/materialdata_me.f
+index 54ddb66..06320af 100644
+--- a/src/materialdata_me.f
++++ b/src/materialdata_me.f
+@@ -38,7 +38,7 @@
+      &     nplicon(0:ntmat_,*),nplkcon(0:ntmat_,*),npmat_
+ !     
+       real*8 elcon(0:ncmat_,ntmat_,*),rhcon(0:1,ntmat_,*),
+-     &     alcon(0:6,ntmat_,*),eth(6),xstiff(27,mi(1),*),
++     &     alcon(0:6,ntmat_,*),eth(6),xstiff(42,mi(1),*),
+      &     orab(7,*),stiff(21),alph(6),alzero(*),rho,t0l,t1l,
+      &     skl(3,3),xa(3,3),elconloc(*),emax,pgauss(3),
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+diff --git a/src/materialdata_th.f b/src/materialdata_th.f
+index 1128819..fcdb425 100644
+--- a/src/materialdata_th.f
++++ b/src/materialdata_th.f
+@@ -30,7 +30,7 @@
+ !     
+       real*8 cocon(0:6,ntmat_,*),orab(7,*),coconloc(6),t1l,
+      &     pgauss(3),rhcon(0:1,ntmat_,*),
+-     &     shcon(0:3,ntmat_,*),rho,sph,xstiff(27,mi(1),*)
++     &     shcon(0:3,ntmat_,*),rho,sph,xstiff(42,mi(1),*)
+ !     
+       two=2
+       four=4
+diff --git a/src/mohrcoulomb.f b/src/mohrcoulomb.f
+index 11c6158..dd53134 100644
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -19,6 +19,19 @@
+       subroutine mohrcoulomb(elconloc,plconloc,xstate,xstateini,
+      &  stiff,emec,icmd,beta,stre,
+      &  ielas,dtime,time,ttime,iel,iint,nstate_,mi,pnewdt)
++      implicit none
++      integer icmd,ielas,iel,iint,nstate_,mi(*)
++      real*8 elconloc(*),plconloc(802),xstate(nstate_,mi(1),*),
++     &     xstateini(nstate_,mi(1),*),stiff(21),emec(6),beta(6),
++     &     stre(6),dtime,time,ttime,pnewdt,skew(15)
++      call mohrcoulomb_full(elconloc,plconloc,xstate,xstateini,
++     &     stiff,emec,icmd,beta,stre,ielas,dtime,time,ttime,
++     &     iel,iint,nstate_,mi,pnewdt,skew)
++      end
++!
++      subroutine mohrcoulomb_full(elconloc,plconloc,xstate,xstateini,
++     &  stiff,emec,icmd,beta,stre,
++     &  ielas,dtime,time,ttime,iel,iint,nstate_,mi,pnewdt,skew)
+ !
+ !     calculates stiffness and stresses for the Mohr-Coulomb
+ !     material law
+@@ -52,7 +65,9 @@
+      &     h6(2),dh6(2,2),dlambdar(3),ddlambdar(3),hr(3),dhr(3,3),
+      &     a(3,3),b(3,3),a1(3),da2(3),t(6,6),dum(6,6),dum1,ya(3,3,3,3)
+ !     
+-      real*8 sbtol
++      real*8 sbtol,skew(15)
++!
++      skew=0.d0
+ !
+       kal=reshape((/1,1,2,2,3,3,1,2,1,3,2,3/),(/2,6/))
+ !     
+@@ -762,6 +777,17 @@ c              dsde(i,j)=dsde(i,j)+t(i,k)*dum(k,j)
+           enddo
+         enddo
+ !     
++!     Preserve the antisymmetric part before packing the symmetric part.
++!
++        n=0
++        do j=2,6
++          do i=1,j-1
++            n=n+1
++            if(xm.ne.xk) skew(n)=
++     &           (dsde(i,j)-dsde(j,i))/2.d0
++          enddo
++        enddo
++!
+ !     symmetrizing the matrix
+ !     
+         stiff(1)=dsde(1,1)
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 13f5e02..814e557 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -101,7 +101,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     memmpc_,mpcfree,icascade,maxlenmpc,*nodempc=NULL,*iaux=NULL,
+     *nodempcref=NULL,memmpcref_,mpcfreeref,*itg=NULL,*ineighe=NULL,
+     *ieg=NULL,ntg=0,ntr,*kontri=NULL,*nloadtr=NULL,idamping=0,
+-    *ipiv=NULL,ntri,newstep,mode=-1,noddiam=-1,nasym=0,im,
++    *ipiv=NULL,ntri,newstep,mode=-1,noddiam=-1,nasym=0,im,mc_asym=0,mcimat,mct,mcbase,
+     ntrit,*inocs=NULL,*nacteq=NULL,*ipface=NULL,masslesslinear=0,
+     *nactdog=NULL,nteq,*itietri=NULL,*koncont=NULL,istrainfree=0,
+     ncont,ne0,nkon0,*ipkon=NULL,*kon=NULL,*ielorien=NULL,
+@@ -424,7 +424,26 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   
+   /* allocating a field for the stiffness matrix */
+   
+-  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++  /* Small-strain non-associated M-C needs its full material Jacobian.
++     Scan active continuum materials, including temperature table rows.
++     The comparison switch retains the old symmetric solve for diagnosis. */
++  if((*nmethod==1)&&(iperturb[1]==0)&&
++     !(getenv("CCX_MC_SYMMETRIC_TANGENT")&&
++       strcmp(getenv("CCX_MC_SYMMETRIC_TANGENT"),"1")==0)){
++    for(i=0;i<*ne;i++){
++      if((ipkon[i]<0)||(lakon[8*i]!='C')) continue;
++      for(j=0;j<mi[2];j++){
++        mcimat=ielmat[mi[2]*i+j]-1;
++        if((mcimat<0)||(nelcon[2*mcimat]!=-53)) continue;
++        for(mct=0;mct<nelcon[2*mcimat+1];mct++){
++          mcbase=(*ncmat_+1)*(*ntmat_)*mcimat+(*ncmat_+1)*mct;
++          if(elcon[mcbase+3]!=elcon[mcbase+4]) mc_asym=1;
++        }
++      }
++    }
++  }
++
++  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+   
+   /* allocating force fields */
+   
+@@ -2562,6 +2581,22 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	  DOUMEMSET(fnext,0,mt**nk,0.);
+ 	}
+ 
++	/* Stay symmetric while all material points are elastic. */
++        if(mc_asym&&(nasym==0)){
++          for(i=0;i<*ne;i++){
++            if(ipkon[i]<0) continue;
++            for(j=0;j<mi[0];j++){
++              for(k=27;k<42;k++){
++                if(xstiff[42*((long long)mi[0]*i+j)+k]!=0.){
++                  nasym=1; break;
++                }
++              }
++              if(nasym) break;
++            }
++            if(nasym) break;
++          }
++        }
++
+ 	mafillsmmain(co,nk,kon,ipkon,lakon,ne,nodeboun,ndirboun,xbounact,nboun,
+ 		     ipompc,nodempc,coefmpc,nmpc,nodeforc,ndirforc,xforcact,
+ 		     nforc,nelemload,sideload,xloadact,nload,xbodyact,ipobody,
+diff --git a/src/objective_shapeener_dx.f b/src/objective_shapeener_dx.f
+index 5d4bcd1..2c3089a 100644
+--- a/src/objective_shapeener_dx.f
++++ b/src/objective_shapeener_dx.f
+@@ -67,7 +67,7 @@
+      &     e,un,al,um,am1,xi,et,ze,tt,exx,eyy,ezz,exy,exz,eyz,
+      &     xsj,vj,t0l,t1l,dtime,weight,pgauss(3),vij,time,ttime,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
+      &     vokl(3,3),xstateini(nstate_,mi(1),*),vikl(3,3),
+      &     gs(8,4),a,reltime,tlayer(4),dlayer(4),xlayer(mi(3),4),
+      &     thicke(mi(3),*),emeini(6,mi(1),*),clearini(3,9,*),
+diff --git a/src/resultsmech.f b/src/resultsmech.f
+index ecca936..4e0a973 100644
+--- a/src/resultsmech.f
++++ b/src/resultsmech.f
+@@ -51,6 +51,7 @@
+      &     irowt(*),jqt(*),jqte(21),irowte(96),icmdcpy,length,id,
+      &     islavquadel(*),node1,node2,j2,ii,mortartrafoflag
+ !     
++      real*8 mcskew(15)
+       real*8 co(3,*),v(0:mi(2),*),shp(4,20),stiini(6,mi(1),*),
+      &     stx(6,mi(1),*),xl(3,20),vl(0:mi(2),20),stre(6),prop(*),
+      &     elcon(0:ncmat_,ntmat_,*),rhcon(0:1,ntmat_,*),xs2(3,7),
+@@ -66,7 +67,7 @@
+      &     e,un,al,um,am1,xi,et,ze,tt,senergy,venergy,
+      &     xsj,qa(*),vj,t0l,t1l,dtime,weight,pgauss(3),vij,time,ttime,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
+      &     vokl(3,3),xstateini(nstate_,mi(1),*),vikl(3,3),
+      &     gs(8,4),a,reltime,tlayer(4),dlayer(4),xlayer(mi(3),4),
+      &     thicke(mi(3),*),emeini(6,mi(1),*),clearini(3,9,*),
+@@ -950,6 +951,13 @@ c     Bernhardi end
+ !     calculating the local stiffness and stress
+ !     
+           nlgeom_undo=0
++          mcskew=0.d0
++          if((kode.eq.-53).and.(iperturb(2).eq.0)) then
++            mattyp=3
++            call mohrcoulomb_full(elconloc,plconloc,xstate,
++     &           xstateini,stiff,emec,icmd,beta,stre,ielas,
++     &           dtime,time,ttime,i,jj,nstate_,mi(1),qa(3),mcskew)
++          else
+           call mechmodel(elconloc,stiff,emec,kode,emec0,ithermal,
+      &         icmd,beta,stre,xkl,ckl,vj,xikl,vij,
+      &         plconloc,xstate,xstateini,ielas,
+@@ -957,6 +965,7 @@ c     Bernhardi end
+      &         iorien,pgauss,orab,eloc,mattyp,qa(3),istep,iinc,
+      &         ipkon,nmethod,iperturb,qa(4),nlgeom_undo,physcon,
+      &         ncmat_,nalcon,imat)
++          endif
+ c          write(*,*) 'resultsmech2 ',i,jj,(stre(m1),m1=1,6)
+ c          write(*,*) 'resultsmech3 ',i,jj,(stiff(m1),m1=1,21)
+ !
+@@ -975,6 +984,9 @@ c          write(*,*) 'resultsmech4 ',i,jj,(stre(m1),m1=1,6)
+             do m1=1,21
+               xstiff(m1,jj,i)=stiff(m1)
+             enddo
++            do m1=1,15
++              xstiff(27+m1,jj,i)=mcskew(m1)
++            enddo
+           endif
+ !     
+           if((iperturb(1).eq.-1).and.(nlgeom_undo.eq.0)) then
+diff --git a/src/resultsmech_matrix.f b/src/resultsmech_matrix.f
+index 32f51c0..7a0be9a 100644
+--- a/src/resultsmech_matrix.f
++++ b/src/resultsmech_matrix.f
+@@ -218,7 +218,7 @@
+      &     ener(mi(1),*),emec(6),eei(6,mi(1),*),enerini(mi(1),*),
+      &     veold(0:mi(2),*),e,un,um,tt,dl,qa(*),t0l,t1l,dtime,time,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
+      &     xstateini(nstate_,mi(1),*),tm(3,3),a,reltime,ttime,
+      &     thicke(mi(3),*),emeini(6,mi(1),*),aly,alz,bey,bez,xi(2),
+      &     vlp(6,2),xi11,xi12,xi22,xk,offset1,offset2,e1(3),e2(3),e3(3),
+diff --git a/src/resultsmech_se.f b/src/resultsmech_se.f
+index a343fb3..f238124 100644
+--- a/src/resultsmech_se.f
++++ b/src/resultsmech_se.f
+@@ -67,13 +67,13 @@
+      &     e,un,al,um,am1,xi,et,ze,tt,exx,eyy,ezz,exy,exz,eyz,
+      &     xsj,vj,t0l,t1l,dtime,weight,pgauss(3),vij,time,ttime,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
+      &     vokl(3,3),xstateini(nstate_,mi(1),*),vikl(3,3),vthj,
+      &     gs(8,4),a,reltime,tlayer(4),dlayer(4),xlayer(mi(3),4),
+      &     thicke(mi(3),*),emeini(6,mi(1),*),clearini(3,9,*),
+      &     pslavsurf(3,*),pmastsurf(6,*),sti(6,mi(1),*),physcon(*),
+      &     fn0(0:mi(2),*),dfn(0:mi(2),*),hglf(3,4),ahr,
+-     &     dxstiff(27,mi(1),ne,*),xdesi(3,*),smscale(1)
++     &     dxstiff(42,mi(1),ne,*),xdesi(3,*),smscale(1)
+ !     
+       include "gauss.f"
+ !     
+diff --git a/src/resultsmech_u.f b/src/resultsmech_u.f
+index e6d8b11..94a201e 100644
+--- a/src/resultsmech_u.f
++++ b/src/resultsmech_u.f
+@@ -51,7 +51,7 @@
+      &     ener(2,mi(1),*),eei(6,mi(1),*),enerini(2,mi(1),*),
+      &     veold(0:mi(2),*),qa(*),dtime,time,ttime,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),
+      &     xstateini(nstate_,mi(1),*),reltime,thicke(mi(3),*),
+      &     emeini(6,mi(1),*)
+ !
+diff --git a/src/resultsmech_u1.f b/src/resultsmech_u1.f
+index d0edd7e..44ea80b 100644
+--- a/src/resultsmech_u1.f
++++ b/src/resultsmech_u1.f
+@@ -233,7 +233,7 @@
+      &     ener(mi(1),*),emec(6),eei(6,mi(1),*),enerini(mi(1),*),
+      &     veold(0:mi(2),*),e,un,um,tt,dl,qa(*),t0l,t1l,dtime,time,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
+      &     xstateini(nstate_,mi(1),*),tm(3,3),a,reltime,ttime,
+      &     thicke(mi(3),*),emeini(6,mi(1),*),aly,alz,bey,bez,xi(2),
+      &     vlp(6,2),xi11,xi12,xi22,xk,offset1,offset2,e1(3),e2(3),e3(3),
+diff --git a/src/resultsmech_us3.f b/src/resultsmech_us3.f
+index 0d68624..809bf69 100644
+--- a/src/resultsmech_us3.f
++++ b/src/resultsmech_us3.f
+@@ -231,7 +231,7 @@
+      &     veold(0:mi(2),*),e,un,um,tt,dl,qa(*),t0l,t1l,dtime,time,
+      &     ttime,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
+      &     xstateini(nstate_,mi(1),*),tm(3,3),a,reltime,kap,
+      &     thicke(mi(3),*),emeini(6,mi(1),*),aly,alz,bey,bez,xi(2),
+      &     vlp(6,2),aa,Bs(2,18),Bb(3,18),Bm(3,18),tau(2),Smf(3),
+diff --git a/src/resultsmech_us45.f b/src/resultsmech_us45.f
+index 3d51306..89537c6 100644
+--- a/src/resultsmech_us45.f
++++ b/src/resultsmech_us45.f
+@@ -214,7 +214,7 @@
+      &     veold(0:mi(2),*),e,un,um,tt,dl,qa(*),t0l,t1l,dtime,time,
+      &     ttime,
+      &     plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-     &     xstiff(27,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
++     &     xstiff(42,mi(1),*),xstate(nstate_,mi(1),*),plconloc(802),
+      &     xstateini(nstate_,mi(1),*),tm(3,3),a,reltime,
+      &     thicke(mi(3),*),emeini(6,mi(1),*),aly,alz,bey,bez,xi(2),
+      &     vlp(6,2),xi11,xi12,xi22,xk,offset1,offset2,e1(3),e2(3),e3(3),
+diff --git a/src/resultstherm.f b/src/resultstherm.f
+index 5a2b598..585de55 100644
+--- a/src/resultstherm.f
++++ b/src/resultstherm.f
+@@ -57,7 +57,7 @@
+      &     springarea(2,*),elconloc(ncmat_),cocon(0:6,ntmat_,*),
+      &     shcon(0:3,ntmat_,*),sph,c1,xi,et,ze,xsj,qa(*),t0l,t1l,dtime,
+      &     weight,pgauss(3),coconloc(6),qflux(3),time,ttime,
+-     &     t1lold,plkcon(0:2*npmat_,ntmat_,*),xstiff(27,mi(1),*),
++     &     t1lold,plkcon(0:2*npmat_,ntmat_,*),xstiff(42,mi(1),*),
+      &     xstate(nstate_,mi(1),*),xstateini(nstate_,mi(1),*),
+      &     xload(2,*),xloadold(2,*),clearini(3,9,*),pslavsurf(3,*),
+      &     pmastsurf(6,*),plicon(0:2*npmat_,ntmat_,*),prop(*),
+diff --git a/src/sensi_coor.c b/src/sensi_coor.c
+index 72ff832..bfbbaf1 100644
+--- a/src/sensi_coor.c
++++ b/src/sensi_coor.c
+@@ -824,7 +824,7 @@ void sensi_coor(double *co,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       /* allocating a field for the stiffness matrix 
+ 	 (calculated in results_se and needed in mafillsmse */
+       
+-      NNEW(xstiff,double,(long long)27*mi[0]**ne);
++      NNEW(xstiff,double,(long long)42*mi[0]**ne);
+ 
+       NNEW(fn,double,mt**nk);  /* FAKE */
+       if(!cyclicsymmetry){
+diff --git a/src/sensi_orien.c b/src/sensi_orien.c
+index 0728de6..1acd2ea 100644
+--- a/src/sensi_orien.c
++++ b/src/sensi_orien.c
+@@ -672,8 +672,8 @@ void sensi_orien(double *co,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       /* allocating a field for the stiffness matrix 
+ 	 (calculated in results_se and needed in mafillsmse */
+       
+-      NNEW(xstiff,double,(long long)27*mi[0]**ne);
+-      if(iorientation==1) NNEW(dxstiff,double,(long long)3*27*mi[0]**ne);
++      NNEW(xstiff,double,(long long)42*mi[0]**ne);
++      if(iorientation==1) NNEW(dxstiff,double,(long long)3*42*mi[0]**ne);
+ 
+       NNEW(fn,double,mt**nk);  /* FAKE */
+       if(!cyclicsymmetry){
+diff --git a/src/steadystate.c b/src/steadystate.c
+index 6840afd..0f00b54 100644
+--- a/src/steadystate.c
++++ b/src/steadystate.c
+@@ -1187,7 +1187,7 @@ void steadystate(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,ITG
+ 	/* determining the elastic constants in xstiff (needed in mafilldmss) */
+ 
+ 	iout=-1;
+-	NNEW(xstiff,double,(long long)27*mi[0]**ne);
++	NNEW(xstiff,double,(long long)42*mi[0]**ne);
+ 	NNEW(v,double,mt**nk);
+ 	NNEW(f,double,*neq);
+ 	if(intpointvar!=1){
+@@ -2685,7 +2685,7 @@ void steadystate(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,ITG
+ 	  /* determining the elastic constants in xstiff (needed in mafilldmss) */
+ 
+ 	  iout=-1;
+-	  NNEW(xstiff,double,(long long)27*mi[0]**ne);
++	  NNEW(xstiff,double,(long long)42*mi[0]**ne);
+ 	  NNEW(v,double,mt**nk);
+ 	  NNEW(f,double,*neq);
+ 	  if(intpointvar!=1){
+diff --git a/src/thermmodel.f b/src/thermmodel.f
+index f49f646..0afcc0c 100644
+--- a/src/thermmodel.f
++++ b/src/thermmodel.f
+@@ -35,7 +35,7 @@
+      &  xstateini(nstate_,mi(1),*),xstate(nstate_,mi(1),*),qflux(3),
+      &  pgauss(3),orab(7,*),abqtime(2),u,dudt,dudg(3),dfdt(3),
+      &  dfdg(3,3),dtemp,dtemdx(3),predef(1),dpred(1),pnewdt,
+-     &  skl(3,3),t1lold,xstiff(27,mi(1),*),xa(3,3),vold(0:mi(2),*),
++     &  skl(3,3),t1lold,xstiff(42,mi(1),*),xa(3,3),vold(0:mi(2),*),
+      &  co(3,*),coefmpc(*),t1l
+ !
+       kal=reshape((/1,1,2,2,3,3,1,2,1,3,2,3/),(/2,6/))
+diff --git a/src/us3_sub.f b/src/us3_sub.f
+index 56ea7dd..74fc3f7 100644
+--- a/src/us3_sub.f
++++ b/src/us3_sub.f
+@@ -40,7 +40,7 @@
+      &  nplicon(0:ntmat_,*),nplkcon(0:ntmat_,*),npmat_
+ !
+       real*8 elcon(0:ncmat_,ntmat_,*),rhcon(0:1,ntmat_,*),
+-     &  alcon(0:6,ntmat_,*),eth(6),xstiff(27,mi(1),*),
++     &  alcon(0:6,ntmat_,*),eth(6),xstiff(42,mi(1),*),
+      &  orab(7,*),stiff(21),alph(6),alzero(*),rho,t0l,t1l,
+      &  skl(3,3),xa(3,3),elconloc(*),emax,pgauss(3),
+      &  plicon(0:2*npmat_,ntmat_,*),plkcon(0:2*npmat_,ntmat_,*),
+-- 
+2.43.0
+

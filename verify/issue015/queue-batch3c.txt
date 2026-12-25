@@ -1,0 +1,3 @@
+W2000_D100_blair_eps0_f1e-4_R50_wk-b3c ~/work/ccx_rel0007_20261125/rerun_failed/W2000_D100_blair_eps0_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-2 1e4 0.05 12 0.08
+W2000_D100_blair_eps1.5e-5_f1e-4_R50_wk-b3c ~/work/ccx_rel0007_20261125/rerun_failed/W2000_D100_blair_eps1.5e-5_f1e-4_R50_wk_rel0007/job.inp 2.833651019e-01 1 1e-2 1e4 0.05 12 0.08
+W1000_D200_k033_eps5e-5_f1e-4_R50_wk-b3c ~/work/ccx_rel0007_20261125/rerun_failed/W1000_D200_k033_eps5e-5_f1e-4_R50_wk_rel0007/job.inp 2.807956061e-01 1 1e-3 1000 1e-2 8 0.1

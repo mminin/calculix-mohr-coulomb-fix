@@ -1,0 +1,345 @@
+From 3a50aa5bc3fd2d8e924e9e7a02070b0259b669d2 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Fri, 27 Nov 2026 11:53:13 -0700
+Subject: [PATCH] Continue Riks through zero mechanical tangents with a
+ bordered solve
+
+Solve displacement and load corrections together instead of requiring an inverse of the mechanical tangent. Preserve the cylindrical arc geometry and constitutive law. Keep symmetric load gauges where possible, use a sparse displacement gauge otherwise, and retry the full preceding direction when a sparse gauge is singular. Recoverable SPOOLES factorization failures request an arc cutback and release partial factors; ordinary solver entry points retain their behavior.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/nonlingeo.c    |  15 ++++---
+ src/riks.h         |  11 ++++-
+ src/riksbordered.h | 108 +++++++++++++++++++++++++++++++++++++++++++++
+ src/spooles.c      |  55 ++++++++++++++++++-----
+ src/spooles.h      |   5 +++
+ 5 files changed, 174 insertions(+), 20 deletions(-)
+ create mode 100644 src/riksbordered.h
+
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 24bf1f5..2017ddf 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -25,6 +25,7 @@
+ #include "mortar.h"
+ #ifdef SPOOLES
+ #include "spooles.h"
++#include "riksbordered.h"
+ #endif
+ #ifdef SGI
+ #include "sgi.h"
+@@ -3217,14 +3218,14 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+               for(k=0;k<riks.n;k++) reference_norm+=riks.reference[k]*riks.reference[k];
+               if(!isfinite(reference_norm)||reference_norm<=0.)
+                 riks_error("reference load has no active mechanical component");
+-              spooles_factor(ad,au,adb,aub,&sigma,icol,irow,&neq[0],&nzs[0],
+-                             &symmetryflag,&inputformat,&nzs[2]);
+-              spooles_solve(b,&neq[0]);
+-              memcpy(riks.direction,riks.reference,(size_t)riks.n*sizeof(double));
+-              spooles_solve(riks.direction,&neq[0]);
+-              spooles_cleanup();
+               riks_displacement(&riks,vold,vini,nactdofinv,mt);
+-              riks_dlambda=riks_correct(&riks,b);
++              {
++                double rhs_factor,direction_factor;
++                if(riks_bordered_solve(&riks,ad,au,icol,irow,nzs[0],nzs[2],nasym,
++                                       b,&rhs_factor,&direction_factor))
++                  riks_dlambda=riks_correct_factors(&riks,b,rhs_factor,direction_factor);
++                else riks_dlambda=0.;
++              }
+               for(k=0;k<riks.n;k++) fext[k]+=riks_dlambda*riks.reference[k];
+               riks_loads(&riks,xforcold,xforcact,xloadold,xloadact,xbodyold,xbodyact,ibody);
+             }else{
+diff --git a/src/riks.h b/src/riks.h
+index 175e9b7..afadb6b 100644
+--- a/src/riks.h
++++ b/src/riks.h
+@@ -119,13 +119,15 @@ static void riks_displacement(Riks *r,const double *u,const double *initial,
+   }
+ }
+ 
+-static double riks_correct(Riks *r,double *correction){
++static double riks_correct_factors(Riks *r,double *correction,
++                                  double rhs_factor,double direction_factor){
+   ITG i,use_previous;
+   long double norm2=0.,previous2=0.,alignment=0.,norm,unit2=0.;
+   long double projected_rhs=0.,projected_increment=0.,reproject=0.;
+   long double transverse2=0.,disc,roundoff,root,angle1=0.,angle2=0.;
+   long double signed_root,delta,compliance=0.,updated_factor;
+   double dlambda,stiffness;
++  if(!isfinite(rhs_factor)||!isfinite(direction_factor)) goto failed;
+   for(i=0;i<r->n;i++){
+     long double q=r->direction[i],previous=r->previous[i],weight=r->weight[i];
+     norm2+=weight*q*q;previous2+=weight*previous*previous;
+@@ -173,8 +175,9 @@ static double riks_correct(Riks *r,double *correction){
+   if(!isfinite(angle1)||!isfinite(angle2)||fmaxl(angle1,angle2)<=0.) goto failed;
+   signed_root=angle1>=angle2?root:-root;
+   delta=(signed_root-projected_rhs-projected_increment-reproject)/norm;
++  delta=fmal(delta,(long double)direction_factor,(long double)rhs_factor);
+   updated_factor=(long double)r->factor+delta;
+-  dlambda=(double)delta;stiffness=compliance!=0.?(double)(1./compliance):0.;
++  dlambda=(double)delta;stiffness=compliance!=0.?(double)(direction_factor/compliance):0.;
+   if(!isfinite(dlambda)||!isfinite((double)updated_factor)||!isfinite(stiffness)) goto failed;
+   /* Assemble the small displacement directly instead of cancelling a large
+      RHS correction against a large load-direction correction. */
+@@ -186,6 +189,10 @@ failed:
+   r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
+ }
+ 
++static double riks_correct(Riks *r,double *correction){
++  return riks_correct_factors(r,correction,0.,1.);
++}
++
+ static void riks_accept(Riks *r,ITG step,ITG inc,double arc,
+                         const double *u,const double *initial,
+                         const ITG *inverse,ITG mt,ITG monitor,char *description){
+diff --git a/src/riksbordered.h b/src/riksbordered.h
+new file mode 100644
+index 0000000..e436dd1
+--- /dev/null
++++ b/src/riksbordered.h
+@@ -0,0 +1,108 @@
++/* Bordered continuation at singular mechanical tangents, GPL-2.0-or-later. */
++#ifndef CCX_RIKSBORDERED_H
++#define CCX_RIKSBORDERED_H
++#include <limits.h>
++
++/* Solve [K -P; scale*g 0] for a particular correction and a tangent
++   direction. The existing exact cylindrical arc constraint chooses their
++   combination; no stiffness is added to K.
++
++   For a symmetric tangent, start with the reference load as the gauge,
++   preserving matrix symmetry. Otherwise start with the strongest displacement
++   component of the preceding increment as a sparse gauge. If that component is orthogonal to the
++   current tangent, retry with the full preceding direction. A failure of
++   both gauges requests an ordinary arc cutback, not a singular-solve exit. */
++static int riks_bordered_solve(Riks *r,const double *ad,const double *au,
++  const ITG *icol,const ITG *irow,ITG nz,ITG upper,ITG nasym,
++  double *rhs,double *rhs_factor,double *direction_factor){
++  ITG j,k,n,border,pivot=-1,attempt,initial=1,symmetry,format;
++  const double *gauge=r->previous;
++  double scale=0.,zero=0.,magnitude=0.;long double norm2=0.,norm;
++  if(r->n<=0||r->n>=INT_MAX||nz<0||nz>INT_MAX-r->n||upper<nz)
++    riks_error("bordered system exceeds SPOOLES integer capacity");
++  n=r->n+1;
++  for(j=0;j<r->n;j++){
++    double value;
++    if(!isfinite(r->weight[j])||r->weight[j]<0.||!isfinite(gauge[j]))
++      riks_error("invalid bordered continuation gauge");
++    value=sqrt(r->weight[j])*fabs(gauge[j]);
++    norm2+=r->weight[j]*(long double)gauge[j]*gauge[j];
++    if(value>magnitude){magnitude=value;pivot=j;}
++  }
++  if(pivot>=0) initial=0;
++  else{
++    gauge=r->predictor_set?r->predictor:r->reference;norm2=0.;
++    for(j=0;j<r->n;j++){
++      double value=sqrt(r->weight[j])*fabs(gauge[j]);
++      if(!isfinite(value)) riks_error("invalid bordered continuation gauge");
++      norm2+=r->weight[j]*(long double)gauge[j]*gauge[j];
++      if(value>magnitude){magnitude=value;pivot=j;}
++    }
++  }
++  if(pivot<0||!isfinite(norm2)) riks_error("zero or invalid bordered continuation gauge");
++  norm=sqrtl(norm2);
++  for(j=0;j<r->n;j++){
++    if(!isfinite(ad[j])||!isfinite(rhs[j])||!isfinite(r->reference[j]))
++      riks_error("nonfinite bordered tangent, residual or reference");
++    scale=fmax(scale,fmax(fabs(ad[j]),fabs(r->reference[j])));
++  }
++  for(k=0;k<nz;k++){
++    if(!isfinite(au[k])||(nasym&&!isfinite(au[upper+k])))
++      riks_error("nonfinite bordered tangent");
++    scale=fmax(scale,fabs(au[k]));
++    if(nasym) scale=fmax(scale,fabs(au[upper+k]));
++  }
++  if(scale<=0.) riks_error("zero bordered tangent and reference load");
++  for(attempt=nasym?1:0;attempt<3;attempt++){
++    ITG old=0,next=0,nznew,*columns,*rows;
++    double *diagonal,*off,*part,*tangent;int ok;
++    symmetry=attempt==0?0:2;format=attempt==0?0:1;
++    border=0;
++    for(j=0;j<r->n;j++)
++      if(r->reference[j]!=0.||(attempt==2?r->weight[j]*gauge[j]!=0.:attempt==1&&j==pivot)) border++;
++    nznew=nz+border;
++    /* The native SPOOLES input count is n + 2*nznew, stored as int. */
++    if(nznew>(INT_MAX-n)/2) riks_error("bordered input exceeds SPOOLES integer capacity");
++    columns=calloc((size_t)n,sizeof(ITG));rows=calloc((size_t)nznew,sizeof(ITG));
++    diagonal=riks_array(n);off=calloc((size_t)2*nznew,sizeof(double));
++    part=riks_array(n);tangent=riks_array(n);
++    if(!columns||!rows||!off) riks_error("cannot allocate bordered matrix");
++    for(j=0;j<r->n;j++){
++      double component=attempt==2?(double)(r->weight[j]*(long double)gauge[j]/norm):
++                        attempt==1&&j==pivot?copysign(sqrt(r->weight[j]),gauge[j]):0.;
++      if(icol[j]<0||icol[j]>nz-old) riks_error("invalid bordered sparse column counts");
++      diagonal[j]=ad[j];columns[j]=icol[j];part[j]=rhs[j];
++      for(k=0;k<icol[j];k++,old++,next++){
++        if(irow[old]<=j+1||irow[old]>r->n) riks_error("invalid bordered sparse row index");
++        rows[next]=irow[old];off[next]=au[old];
++        off[nznew+next]=nasym?au[upper+old]:au[old];
++      }
++      if(component!=0.||r->reference[j]!=0.){
++        columns[j]++;rows[next]=n;
++        off[next]=attempt==0?-r->reference[j]:scale*component;
++        off[nznew+next]=-r->reference[j];next++;
++      }
++    }
++    if(old!=nz||next!=nznew) riks_error("invalid bordered sparse matrix extent");
++    tangent[n-1]=attempt==0?-scale:scale;
++    ok=spooles_factor_try(diagonal,off,diagonal,off,&zero,columns,rows,&n,&nznew,
++                         &symmetry,&format,&nznew);
++    if(ok){
++      spooles_solve(part,&n);spooles_solve(tangent,&n);spooles_cleanup();
++      /* Preserve the first predictor's positive load orientation of K^-1 P. */
++      if(initial&&!r->predictor_set&&tangent[n-1]<0.)
++        for(j=0;j<n;j++) tangent[j]=-tangent[j];
++      memcpy(rhs,part,(size_t)r->n*sizeof(double));
++      memcpy(r->direction,tangent,(size_t)r->n*sizeof(double));
++      *rhs_factor=part[n-1];*direction_factor=tangent[n-1];
++    }
++    free(columns);free(rows);free(diagonal);free(off);free(part);free(tangent);
++    if(ok) return 1;
++    if(attempt==0) printf(" RIKS load gauge is singular; retrying displacement component\n");
++    if(attempt==1) printf(" RIKS sparse gauge is singular; retrying full direction\n");
++  }
++  printf(" RIKS bordered tangent is singular; requesting arc cutback\n");
++  r->failed=1;memset(rhs,0,(size_t)r->n*sizeof(double));
++  return 0;
++}
++#endif
+diff --git a/src/spooles.c b/src/spooles.c
+index ac9f957..85d5a82 100644
+--- a/src/spooles.c
++++ b/src/spooles.c
+@@ -162,12 +162,13 @@ static void ssolve_permuteout(DenseMtx *mtxX, IV *newToOldIV, FILE *msgFile)
+ 	}
+ }
+ 
+- void factor(struct factorinfo *pfi, InpMtx *mtxA, int size, FILE *msgFile,
+-             int *symmetryflagi4)
++static int factor_internal(struct factorinfo *pfi, InpMtx *mtxA, int size, FILE *msgFile,
++             int *symmetryflagi4, int recover)
+ {
+ 	Graph *graph;
+ 	IVL *symbfacIVL;
+ 	Chv *rootchv;
++	int successful=1;
+ 
+ 	/* Initialize pfi: */
+ 	pfi->size = size;
+@@ -223,12 +224,16 @@ static void ssolve_permuteout(DenseMtx *mtxX, IV *newToOldIV, FILE *msgFile)
+ 		}
+ 		if (rootchv != NULL) {
+ 			fprintf(pfi->msgFile, "\n\n matrix found to be singular\n");
+-			exit(-1);
++			if(!recover) exit(-1);
++			while(rootchv!=NULL){
++				Chv *next=rootchv->next;Chv_free(rootchv);rootchv=next;
++			}
++			successful=0;goto factor_cleanup;
+ 		}
+ 		if (error >= 0) {
+-			fprintf(pfi->msgFile, "\n\nerror encountered at front %d",
+-				error);
+-			exit(-1);
++			fprintf(pfi->msgFile, "\n\nerror encountered at front %d",error);
++			if(!recover) exit(-1);
++			successful=0;goto factor_cleanup;
+ 		}
+ 	}
+ 	/*
+@@ -236,10 +241,16 @@ static void ssolve_permuteout(DenseMtx *mtxX, IV *newToOldIV, FILE *msgFile)
+ 	 */
+ 	ssolve_postfactor(pfi->frontmtx, pfi->msgFile);
+ 
+-	/* cleanup: */
++factor_cleanup:
+ 	IVL_free(symbfacIVL);
+ 	InpMtx_free(mtxA);
+ 	Graph_free(graph);
++	return successful;
++}
++
++void factor(struct factorinfo *pfi, InpMtx *mtxA, int size, FILE *msgFile,
++            int *symmetryflagi4){
++    factor_internal(pfi,mtxA,size,msgFile,symmetryflagi4,0);
+ }
+ 
+ DenseMtx *fsolve(struct factorinfo *pfi, DenseMtx *mtxB)
+@@ -456,9 +467,9 @@ DenseMtx *fsolve_MT(struct factorinfo *pfi, DenseMtx *mtxB)
+ FILE *msgFile;
+ struct factorinfo pfi;
+ 
+-void spooles_factor(double *ad, double *au,  double *adb, double *aub, 
+-             double *sigma,ITG *icol, ITG *irow, ITG *neq, ITG *nzs, 
+-	     ITG *symmetryflag, ITG *inputformat, ITG *nzs3)
++static int spooles_factor_internal(double *ad, double *au, double *adb, double *aub,
++             double *sigma,ITG *icol, ITG *irow, ITG *neq, ITG *nzs,
++             ITG *symmetryflag, ITG *inputformat, ITG *nzs3, int recover)
+ {
+ 	int size = *neq;
+ 	int symmetryflagi4=*symmetryflag;
+@@ -641,6 +652,10 @@ void spooles_factor(double *ad, double *au,  double *adb, double *aub,
+ 	/* solve it! */
+ 
+ 
++/* Riks must recover from a singular continuation gauge. This path
++           uses the serial factorization and leaves ordinary/MT callers unchanged. */
++        if(recover) return factor_internal(&pfi,mtxA,size,msgFile,&symmetryflagi4,1);
++
+ #ifdef USE_MT
+ 	/* Rules for parallel solve:
+            a. determining the maximum number of cpus:
+@@ -717,6 +732,24 @@ void spooles_factor(double *ad, double *au,  double *adb, double *aub,
+ 	printf(" Using 1 cpu for spooles.\n\n");
+ 	factor(&pfi, mtxA, size, msgFile,&symmetryflagi4);
+ #endif
++    return 1;
++}
++
++void spooles_factor(double *ad,double *au,double *adb,double *aub,double *sigma,
++                    ITG *icol,ITG *irow,ITG *neq,ITG *nzs,ITG *symmetryflag,
++                    ITG *inputformat,ITG *nzs3){
++    spooles_factor_internal(ad,au,adb,aub,sigma,icol,irow,neq,nzs,
++                            symmetryflag,inputformat,nzs3,0);
++}
++
++/* On failure release the partial factorization before a gauge retry/cutback. */
++int spooles_factor_try(double *ad,double *au,double *adb,double *aub,double *sigma,
++                      ITG *icol,ITG *irow,ITG *neq,ITG *nzs,ITG *symmetryflag,
++                      ITG *inputformat,ITG *nzs3){
++    int ok=spooles_factor_internal(ad,au,adb,aub,sigma,icol,irow,neq,nzs,
++                                  symmetryflag,inputformat,nzs3,1);
++    if(!ok) spooles_cleanup();
++    return ok;
+ }
+ 
+ /** 
+@@ -754,7 +787,7 @@ void spooles_solve(double *b, ITG *neq)
+ 
+ #ifdef USE_MT
+ 	//	printf(" Using up to %d cpu(s) for spooles.\n\n", num_cpus);
+-	if (num_cpus > 1) {
++	if (num_cpus > 1 && pfi.solvemap != NULL) {
+ 		/* do not use the multithreaded solver unless
+ 		 * we have multiple threads - avoid the
+ 		 * locking overhead
+diff --git a/src/spooles.h b/src/spooles.h
+index a95591d..fdec70a 100644
+--- a/src/spooles.h
++++ b/src/spooles.h
+@@ -52,6 +52,11 @@ void spooles_factor(double *ad, double *au, double *adb, double *aub,
+                     ITG *neq, ITG *nzs, ITG *symmetryflag,
+                     ITG *inputformat, ITG *nzs3);
+ 
++/* Recoverable serial factorization for continuation gauge retries. */
++int spooles_factor_try(double *ad,double *au,double *adb,double *aub,double *sigma,
++                      ITG *icol,ITG *irow,ITG *neq,ITG *nzs,ITG *symmetryflag,
++                      ITG *inputformat,ITG *nzs3);
++
+ void spooles_solve(double *b, ITG *neq);
+ 
+ void spooles_cleanup();
+-- 
+2.43.0
+

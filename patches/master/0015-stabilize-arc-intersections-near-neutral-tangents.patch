@@ -1,0 +1,125 @@
+From ce0cc9c602d9f755826225b5b973e9cfd0bd328d Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 26 Nov 2026 11:55:55 -0700
+Subject: [PATCH] Compute arc intersections without cancelling large
+ corrections
+
+Form the transverse correction first, then intersect its norm with the arc radius. Accumulate projections in extended precision and construct the small displacement directly. This preserves valid near-neutral intersections and rejects genuinely disjoint corrections without losing the arc radius to cancellation.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/riks.h | 87 +++++++++++++++++++++++++++++++++---------------------
+ 1 file changed, 53 insertions(+), 34 deletions(-)
+
+diff --git a/src/riks.h b/src/riks.h
+index a54c1b8..175e9b7 100644
+--- a/src/riks.h
++++ b/src/riks.h
+@@ -120,51 +120,70 @@ static void riks_displacement(Riks *r,const double *u,const double *initial,
+ }
+ 
+ static double riks_correct(Riks *r,double *correction){
+-  ITG i;
+-  double norm2=riks_dot(r,r->direction,r->direction),norm,sign=1.;
+-  double projection=0.,constant,disc,roundoff,root,z1,z2,angle1=0.,angle2=0.,z,dlambda;
+-  if(!isfinite(norm2)||norm2<=0.){
+-    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
++  ITG i,use_previous;
++  long double norm2=0.,previous2=0.,alignment=0.,norm,unit2=0.;
++  long double projected_rhs=0.,projected_increment=0.,reproject=0.;
++  long double transverse2=0.,disc,roundoff,root,angle1=0.,angle2=0.;
++  long double signed_root,delta,compliance=0.,updated_factor;
++  double dlambda,stiffness;
++  for(i=0;i<r->n;i++){
++    long double q=r->direction[i],previous=r->previous[i],weight=r->weight[i];
++    norm2+=weight*q*q;previous2+=weight*previous*previous;
++    alignment+=weight*q*previous;
+   }
+-  norm=sqrt(norm2);
++  if(!isfinite(norm2)||norm2<=0.) goto failed;
++  norm=sqrtl(norm2);
+   if(!r->predictor_set){
+-    if(riks_dot(r,r->direction,r->previous)<0.) sign=-1.;
+-    for(i=0;i<r->n;i++) r->predictor[i]=sign*r->direction[i]/norm;
++    long double sign=alignment<0.?-1.:1.;
++    for(i=0;i<r->n;i++) r->predictor[i]=(double)(sign*r->direction[i]/norm);
+     r->predictor_set=1;
+   }
+-  constant=-r->arc*r->arc;
++  /* Project before forming the discriminant. Subtracting projection^2
++     from the total correction norm loses arc^2 near a neutral tangent. */
+   for(i=0;i<r->n;i++){
+-    double base=r->increment[i]+correction[i];
+-    projection+=r->weight[i]*r->direction[i]/norm*base;
+-    constant+=r->weight[i]*base*base;
+-  }
+-  disc=projection*projection-constant;
+-  roundoff=64.*2.2204460492503131e-16*
+-    (projection*projection+fabs(constant)+r->arc*r->arc);
+-  if(!isfinite(disc)||disc < -roundoff){
+-    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
++    long double unit=r->direction[i]/norm,weight=r->weight[i];
++    unit2+=weight*unit*unit;
++    projected_rhs+=weight*unit*correction[i];
++    projected_increment+=weight*unit*r->increment[i];
+   }
+-  root=sqrt(fmax(0.,disc));z1=-projection+root;z2=-projection-root;
+-  norm2=riks_dot(r,r->previous,r->previous);
++  projected_rhs/=unit2;projected_increment/=unit2;
+   for(i=0;i<r->n;i++){
+-    double base=r->increment[i]+correction[i],unit=r->direction[i]/norm;
+-    double orientation=norm2>0.?r->previous[i]:r->predictor[i];
+-    angle1+=r->weight[i]*(base+z1*unit)*orientation;
+-    angle2+=r->weight[i]*(base+z2*unit)*orientation;
++    long double unit=r->direction[i]/norm;
++    correction[i]=(double)(((long double)correction[i]-projected_rhs*unit)+
++                           ((long double)r->increment[i]-projected_increment*unit));
++    reproject+=r->weight[i]*unit*correction[i];
+   }
+-  if(fmax(angle1,angle2)<=0.){
+-    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
++  reproject/=unit2;
++  for(i=0;i<r->n;i++){
++    correction[i]=(double)((long double)correction[i]-reproject*r->direction[i]/norm);
++    transverse2+=r->weight[i]*(long double)correction[i]*correction[i];
+   }
+-  z=angle1>=angle2?z1:z2;dlambda=z/norm;
+-  if(!isfinite(dlambda)){
+-    r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
++  disc=(long double)r->arc*r->arc-transverse2;
++  roundoff=128.*2.2204460492503131e-16L*((long double)r->arc*r->arc+transverse2);
++  if(!isfinite(disc)||disc< -roundoff) goto failed;
++  root=sqrtl(fmaxl(0.,disc)/unit2);
++  use_previous=previous2>0.;
++  for(i=0;i<r->n;i++){
++    long double unit=r->direction[i]/norm;
++    long double orientation=use_previous?r->previous[i]:r->predictor[i];
++    angle1+=r->weight[i]*(correction[i]+root*unit)*orientation;
++    angle2+=r->weight[i]*(correction[i]-root*unit)*orientation;
++    compliance+=(long double)r->reference[i]*r->direction[i];
+   }
+-  for(i=0;i<r->n;i++) correction[i]+=dlambda*r->direction[i];
+-  r->factor+=dlambda;
+-  r->stiffness=0.;
+-  for(i=0;i<r->n;i++) r->stiffness+=r->reference[i]*r->direction[i];
+-  if(r->stiffness!=0.) r->stiffness=1./r->stiffness;
++  if(!isfinite(angle1)||!isfinite(angle2)||fmaxl(angle1,angle2)<=0.) goto failed;
++  signed_root=angle1>=angle2?root:-root;
++  delta=(signed_root-projected_rhs-projected_increment-reproject)/norm;
++  updated_factor=(long double)r->factor+delta;
++  dlambda=(double)delta;stiffness=compliance!=0.?(double)(1./compliance):0.;
++  if(!isfinite(dlambda)||!isfinite((double)updated_factor)||!isfinite(stiffness)) goto failed;
++  /* Assemble the small displacement directly instead of cancelling a large
++     RHS correction against a large load-direction correction. */
++  for(i=0;i<r->n;i++)
++    correction[i]=(double)((long double)correction[i]+signed_root*r->direction[i]/norm-r->increment[i]);
++  r->factor=(double)updated_factor;r->stiffness=stiffness;
+   return dlambda;
++failed:
++  r->failed=1;memset(correction,0,(size_t)r->n*sizeof(double));return 0.;
+ }
+ 
+ static void riks_accept(Riks *r,ITG step,ITG inc,double arc,
+-- 
+2.43.0
+

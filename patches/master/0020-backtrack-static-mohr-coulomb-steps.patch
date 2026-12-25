@@ -1,0 +1,146 @@
+From 466309be0009f6277a1929ea6c2fc0c9326396d0 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Fri, 27 Nov 2026 18:02:53 -0700
+Subject: [PATCH] Backtrack residual-increasing small-strain Mohr-Coulomb
+ Newton steps
+
+Add opt-in Armijo backtracking for static Mohr-Coulomb steps without ties or contact (CCX_MC_LINE_SEARCH=1). Re-evaluate trial stress and state from accepted plastic history. Preserve the undamped displacement-correction convergence check and honor stronger local cutback requests. Associated materials are included without changing their matrix symmetry. Keep Riks and other analysis paths on their existing iteration scheme.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/nonlingeo.c | 70 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 2017ddf..085fdcd 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -104,7 +104,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     memmpc_,mpcfree,icascade,maxlenmpc,*nodempc=NULL,*iaux=NULL,
+     *nodempcref=NULL,memmpcref_,mpcfreeref,*itg=NULL,*ineighe=NULL,
+     *ieg=NULL,ntg=0,ntr,*kontri=NULL,*nloadtr=NULL,idamping=0,
+-    *ipiv=NULL,ntri,newstep,mode=-1,noddiam=-1,nasym=0,im,mc_asym=0,mcimat,mct,mcbase,
++    *ipiv=NULL,ntri,newstep,mode=-1,noddiam=-1,nasym=0,im,mc_asym=0,mc_present=0,mcimat,mct,mcbase,
+     ntrit,*inocs=NULL,*nacteq=NULL,*ipface=NULL,masslesslinear=0,
+     *nactdog=NULL,nteq,*itietri=NULL,*koncont=NULL,istrainfree=0,
+     ncont,ne0,nkon0,*ipkon=NULL,*kon=NULL,*ielorien=NULL,
+@@ -184,6 +184,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     *fullgmatrix=NULL,*fullr=NULL,*alglob=NULL,*damn=NULL,*errn=NULL;
+ 	 
+   Riks riks={0};
++  ITG mc_ls=0,mc_ls_failed=0,mc_ls_try;
++  double mc_merit0=0.,mc_merit1=0.,mc_noise=0.,mc_alpha=1.;
+   Erosion erosion={0};
+   ErosionMesh erosion_mesh={0};
+   ITG riks_idrct=(*idrct==2)?0:*idrct;
+@@ -430,6 +432,10 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 			 ipkon,lakon,kon,ne));
+ 			 SFREE(nodorig);*/
+   
++  mc_ls=((*nmethod==1)&&(iperturb[1]==0)&&(*ithermal<=1)&&(*ntie==0)&&
++         (!riks.active)&&getenv("CCX_MC_LINE_SEARCH")&&
++         strcmp(getenv("CCX_MC_LINE_SEARCH"),"1")==0);
++
+   /* allocating a field for the stiffness matrix */
+   
+   /* Preserve the full small-strain M-C Jacobian for non-associated flow
+@@ -446,6 +452,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+       for(j=0;j<mi[2];j++){
+         mcimat=ielmat[mi[2]*i+j]-1;
+         if((mcimat<0)||(nelcon[2*mcimat]!=-53)) continue;
++        mc_present=1;
+         for(mct=0;mct<nelcon[2*mcimat+1];mct++){
+           mcbase=(*ncmat_+1)*(*ntmat_)*mcimat+(*ncmat_+1)*mct;
+           if(elcon[mcbase+3]!=elcon[mcbase+4]) mc_asym=1;
+@@ -2998,6 +3005,14 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 		     fini,islavnode,nslavnode,mortar,ntie,mi,
+ 		     nzs,&nasym,&idamping,veold,adc,auc,cvini,cv,&alpham,
+ 		     &num_cpus);
++        mc_ls_failed=0;mc_merit0=0.;mc_noise=0.;mc_alpha=1.;
++        if(mc_ls&&mc_present&&!riks.active){
++          for(k=0;k<neq[0];k++){
++            mc_merit0+=b[k]*b[k];
++            mc_noise+=fext[k]*fext[k]+f[k]*f[k];
++          }
++          mc_noise*=3.2311742677852644e-27; /* (256*DBL_EPSILON)^2 */
++        }
+       }else{
+ 	NNEW(volddof,double,neq[0]);
+ 	if(ncont!=0){NNEW(qb,double,neqtot);}
+@@ -3645,6 +3660,54 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	if(ne1d2d==1)SFREE(inum);
+       }
+       
++      /* Residual-norm Armijo backtracking. Every trial reuses the accepted
++         plastic history; the undamped correction still controls convergence. */
++      if(mc_ls&&mc_present&&!riks.active&&mc_merit0>mc_noise&&qa[2]<=0.){
++        mc_alpha=1.;
++        for(mc_ls_try=0;mc_ls_try<=50;mc_ls_try++){
++          mc_merit1=0.;
++          for(k=0;k<neq[0];k++){
++            double residual=fext[k]-f[k];mc_merit1+=residual*residual;
++          }
++          if(isfinite(mc_merit1)&&
++             mc_merit1<=(1.-1.e-4*mc_alpha)*mc_merit0+mc_noise) break;
++          if(mc_ls_try==50){mc_ls_failed=1;break;}
++          mc_alpha*=.5;
++          for(k=0;k<neq[1];k++) b[k]*=.5;
++          SFREE(v);SFREE(stx);SFREE(fn);
++          MNEW(v,double,mt**nk);
++          isiz=mt**nk;cpypardou(v,vold,&isiz,&num_cpus);
++          NNEW(stx,double,6*mi[0]**ne);MNEW(fn,double,mt**nk);
++          if(ne1d2d==1) NNEW(inum,ITG,*nk);
++	results(co,nk,kon,ipkon,lakon,ne,v,stn,inum,stx,
++		elcon,nelcon,rhcon,nrhcon,alcon,nalcon,alzero,ielmat,
++		ielorien,norien,orab,ntmat_,t0,t1act,ithermal,
++		prestr,iprestr,filab,eme,emn,een,iperturb,
++		f,fn,nactdof,&iout,qa,vold,b,nodeboun,
++		ndirboun,xbounact,nboun,ipompc,
++		nodempc,coefmpc,labmpc,nmpc,nmethod,cam,&neq[1],veold,accold,
++		&bet,&gam,&dtime,&time,ttime,plicon,nplicon,plkcon,nplkcon,
++		xstateini,xstiff,xstate,npmat_,epn,matname,mi,&ielas,
++		&icmd,ncmat_,nstate_,stiini,vini,ikboun,ilboun,ener,enern,
++		emeini,xstaten,eei,enerini,cocon,ncocon,set,nset,istartset,
++		iendset,ialset,nprint,prlab,prset,qfx,qfn,trab,inotr,ntrans,
++		fmpc,nelemload,nload,ikmpc,ilmpc,istep,&iinc,springarea,
++		&reltime,&ne0,thicke,shcon,nshcon,
++		sideload,xloadact,xloadold,&icfd,inomat,pslavsurf,pmastsurf,
++		mortar,islavact,cdn,islavnode,nslavnode,ntie,clearini,
++		islavsurf,ielprop,prop,energyini,energy,&kscale,iponoeln,
++		inoeln,nener,orname,network,ipobody,xbodyact,ibody,typeboun,
++		itiefac,tieset,smscale,&mscalmethod,nbody,t0g,t1g,
++		islavquadel,aut,irowt,jqt,&mortartrafoflag,
++		&intscheme,physcon,dam,damn,iponoel);
++          if(ne1d2d==1) SFREE(inum);
++          if(qa[2]>0.){mc_ls_failed=1;break;}
++        }
++        if(mc_ls_try>0) printf(" MC residual line search: step %" ITGFORMAT
++          " inc %" ITGFORMAT " it %" ITGFORMAT " alpha %.12g merit %.12g -> %.12g %s\n",
++          *istep,iinc,iit,mc_alpha,mc_merit0,mc_merit1,mc_ls_failed?"cutback":"accepted");
++      }
++
+       /* calculating the residual */
+ 
+       // next line: change on 19072022
+@@ -3709,6 +3772,10 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	  }
+ 	}
+       
++        /* A damped trial must not hide a large full Newton correction.
++           Update the accepted-increment scale above using the actual move. */
++        if(mc_ls&&mc_alpha<1.) cam[0]/=mc_alpha;
++
+ 	/* calculating the maximum residual */
+ 
+ 	for(k=0;k<2;++k){
+@@ -3800,6 +3867,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 	}
+ 	fflush(stdout);
+ 	  
++        if(mc_ls_failed&&(qa[2]<=0.||qa[2]>0.5)) qa[2]=0.5;
+         if(riks.active&&riks.failed) qa[2]=0.25;
+ 
+ 	FORTRAN(writecvg,(istep,&iinc,&icutb,&iit,ne,&ne0,ram,qam,cam,uam,
+-- 
+2.43.0
+

@@ -1,0 +1,38 @@
+From 51a6cffdae0ee634289e9e66293c0110034f8199 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Wed, 25 Nov 2026 10:03:29 -0700
+Subject: [PATCH] Read all initial solution state variables and integration
+ points
+
+Use the beginning of continuation lines for variables beyond the first six and return only on a parse error. The unconditional return previously left variable seven and all later integration points unset while the solver could exit successfully.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/initialconditionss.f | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/initialconditionss.f b/src/initialconditionss.f
+index dac1052..aa4bd72 100644
+--- a/src/initialconditionss.f
++++ b/src/initialconditionss.f
+@@ -989,12 +989,13 @@ c     endif
+      &                 ipol,inl,ipoinp,inp,ipoinpc)
+                   if((istat.lt.0).or.(key.eq.1)) return
+                   do j=1,jmax
+-                    read(textpart(j+2)(1:20),'(f20.0)',
++                    read(textpart(j)(1:20),'(f20.0)',
+      &                   iostat=istat) beta(j)
+-                    if(istat.gt.0) 
+-     &                   call inputerror(inpc,ipoinpc,iline,
++                    if(istat.gt.0) then
++                      call inputerror(inpc,ipoinpc,iline,
+      &                   "*INITIAL CONDITIONS%",ier)
+-                    return
++                      return
++                    endif
+                     xstate(ntot+j,k,l)=beta(j)
+                   enddo
+                   ntot=ntot+jmax
+-- 
+2.43.0
+

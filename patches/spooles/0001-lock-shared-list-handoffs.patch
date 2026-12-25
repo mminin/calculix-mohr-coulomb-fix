@@ -1,0 +1,238 @@
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Sun, 20 Dec 2026 12:00:00 -0700
+Subject: [PATCH] SPOOLES: take the lock for every shared-list operation
+
+ChvList_getList() and SubMtxList_getList() read the list head, then the count,
+and take and clear the head without the lock once the count is zero. GCC keeps
+the head from the first read. If the last thread adds its object between the
+two reads, the old head is used, the list is cleared, and that object is lost.
+The parallel factorization (ChvList) and the parallel triangular solve
+(SubMtxList) then return a wrong result without any message.
+
+Take the head and clear it in one locked step, and lock the other operations
+whenever the list has a lock. Serial lists have no lock and are unchanged.
+
+Found and checked with verify/issue029/factor_stress.c; see issue 029.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/ChvList/src/util.c
++++ b/ChvList/src/util.c
+@@ -18,6 +18,7 @@
+    ChvList   *chvlist,
+    int       ilist
+ ) {
++int   rc ;
+ /*
+    ---------------
+    check the input
+@@ -27,7 +28,14 @@
+    fprintf(stderr, "\n fatal error in ChvList_isListNonempty(%p,%d)"
+            "\n bad input\n", chvlist, ilist) ;
+ }
+-return(chvlist->heads[ilist] != NULL) ; }
++if ( chvlist->lock != NULL ) {
++   Lock_lock(chvlist->lock) ;
++}
++rc = (chvlist->heads[ilist] != NULL) ;
++if ( chvlist->lock != NULL ) {
++   Lock_unlock(chvlist->lock) ;
++}
++return(rc) ; }
+ 
+ /*--------------------------------------------------------------------*/
+ /*
+@@ -43,6 +51,7 @@
+    ChvList   *chvlist,
+    int       ilist
+ ) {
++int   rc ;
+ /*
+    ---------------
+    check the input
+@@ -52,11 +61,14 @@
+    fprintf(stderr, "\n fatal error in ChvList_isCountZero(%p,%d)"
+            "\n bad input\n", chvlist, ilist) ;
+ }
+-if ( chvlist->counts == NULL ) {
+-   return(1) ;
+-} else {
+-   return(chvlist->counts[ilist] == 0) ;
++if ( chvlist->lock != NULL ) {
++   Lock_lock(chvlist->lock) ;
++}
++rc = ( chvlist->counts == NULL || chvlist->counts[ilist] == 0 ) ;
++if ( chvlist->lock != NULL ) {
++   Lock_unlock(chvlist->lock) ;
+ }
++return(rc) ;
+ }
+ 
+ /*--------------------------------------------------------------------*/
+@@ -92,8 +104,7 @@
+         chvlist, chv, ilist) ;
+ fflush(stdout) ;
+ #endif
+-if ( chvlist->lock != NULL
+-   && (chvlist->flags == NULL || chvlist->flags[ilist] == 'Y' ) ) {
++if ( chvlist->lock != NULL ) {
+ /*
+    --------------------------------------------------
+    we must lock the list to (possibly) add the object
+@@ -163,31 +174,21 @@
+ fprintf(stdout, "\n ChvList %p : get list %d", chvlist, ilist) ;
+ fflush(stdout) ;
+ #endif
+-if ( chvlist->heads[ilist] != NULL ) {
+-   if ( chvlist->lock == NULL
+-     || (chvlist->flags != NULL && chvlist->flags[ilist] == 'N')
+-     || (chvlist->counts != NULL && chvlist->counts[ilist] == 0) ) {
+-/*
+-      ------------------------
+-      no need to lock the list
+-      ------------------------
+-*/
+-      chv = chvlist->heads[ilist] ;
+-      chvlist->heads[ilist] = NULL ;
+-   } else {
+-/*
+-      ----------------------------------------------------
+-      we must lock the list to return the head of the list
+-      ----------------------------------------------------
+-*/
+-      Lock_lock(chvlist->lock) ;
+-      chv = chvlist->heads[ilist] ;
+-      chvlist->heads[ilist] = NULL ;
+-      chvlist->nlocks++ ;
+-      Lock_unlock(chvlist->lock) ;
+-   }
+-} else {
+-   chv = NULL ;
++/*
++   --------------------------------------------------------------------
++   take the head and clear it in one locked step. reading the head, then
++   the count, then clearing the head without the lock loses an object
++   that another thread adds in between.
++   --------------------------------------------------------------------
++*/
++if ( chvlist->lock != NULL ) {
++   Lock_lock(chvlist->lock) ;
++   chvlist->nlocks++ ;
++}
++chv = chvlist->heads[ilist] ;
++chvlist->heads[ilist] = NULL ;
++if ( chvlist->lock != NULL ) {
++   Lock_unlock(chvlist->lock) ;
+ }
+ #if MYDEBUG > 0
+ fprintf(stdout, "\n ChvList %p : chv %p", chvlist, chv) ;
+--- a/SubMtxList/src/util.c
++++ b/SubMtxList/src/util.c
+@@ -18,6 +18,7 @@
+    SubMtxList   *list,
+    int          ilist
+ ) {
++int   rc ;
+ /*
+    ---------------
+    check the input
+@@ -28,7 +29,14 @@
+            "\n fatal error in SubMtxList_isListNonempty(%p,%d)"
+            "\n bad input\n", list, ilist) ;
+ }
+-return(list->heads[ilist] != NULL) ; }
++if ( list->lock != NULL ) {
++   Lock_lock(list->lock) ;
++}
++rc = (list->heads[ilist] != NULL) ;
++if ( list->lock != NULL ) {
++   Lock_unlock(list->lock) ;
++}
++return(rc) ; }
+ 
+ /*--------------------------------------------------------------------*/
+ /*
+@@ -44,6 +52,7 @@
+    SubMtxList   *list,
+    int          ilist
+ ) {
++int   rc ;
+ /*
+    ---------------
+    check the input
+@@ -53,11 +62,14 @@
+    fprintf(stderr, "\n fatal error in SubMtxList_isCountZero(%p,%d)"
+            "\n bad input\n", list, ilist) ;
+ }
+-if ( list->counts == NULL ) {
+-   return(1) ;
+-} else {
+-   return(list->counts[ilist] == 0) ;
++if ( list->lock != NULL ) {
++   Lock_lock(list->lock) ;
++}
++rc = ( list->counts == NULL || list->counts[ilist] == 0 ) ;
++if ( list->lock != NULL ) {
++   Lock_unlock(list->lock) ;
+ }
++return(rc) ;
+ }
+ 
+ /*--------------------------------------------------------------------*/
+@@ -91,8 +103,7 @@
+         list, mtx, ilist) ;
+ fflush(stdout) ;
+ #endif
+-if ( list->lock != NULL
+-   && (list->flags == NULL || list->flags[ilist] == 'Y' ) ) {
++if ( list->lock != NULL ) {
+ /*
+    --------------------------------------------------
+    we must lock the list to (possibly) add the object
+@@ -162,31 +173,21 @@
+ fprintf(stdout, "\n SubMtxList %p : get list %d", list, ilist) ;
+ fflush(stdout) ;
+ #endif
+-if ( list->heads[ilist] != NULL ) {
+-   if ( list->lock == NULL
+-     || (list->flags != NULL && list->flags[ilist] == 'N')
+-     || (list->counts != NULL && list->counts[ilist] == 0) ) {
+-/*
+-      ------------------------
+-      no need to lock the list
+-      ------------------------
+-*/
+-      mtx = list->heads[ilist] ;
+-      list->heads[ilist] = NULL ;
+-   } else {
+-/*
+-      ----------------------------------------------------
+-      we must lock the list to return the head of the list
+-      ----------------------------------------------------
+-*/
+-      Lock_lock(list->lock) ;
+-      mtx = list->heads[ilist] ;
+-      list->heads[ilist] = NULL ;
+-      list->nlocks++ ;
+-      Lock_unlock(list->lock) ;
+-   }
+-} else {
+-   mtx = NULL ;
++/*
++   --------------------------------------------------------------------
++   take the head and clear it in one locked step. reading the head, then
++   the count, then clearing the head without the lock loses an object
++   that another thread adds in between.
++   --------------------------------------------------------------------
++*/
++if ( list->lock != NULL ) {
++   Lock_lock(list->lock) ;
++   list->nlocks++ ;
++}
++mtx = list->heads[ilist] ;
++list->heads[ilist] = NULL ;
++if ( list->lock != NULL ) {
++   Lock_unlock(list->lock) ;
+ }
+ #if MYDEBUG > 0
+ fprintf(stdout, "\n SubMtxList %p : mtx %p", list, mtx) ;

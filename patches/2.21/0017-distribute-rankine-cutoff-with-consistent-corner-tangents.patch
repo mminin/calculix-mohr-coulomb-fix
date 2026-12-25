@@ -1,0 +1,702 @@
+From e761a1adbc660b7bf0eedbecbbb16f6a58f203ec Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 26 Nov 2026 19:34:42 -0700
+Subject: [PATCH] Distribute Rankine cutoff with consistent corner and apex
+ tangents
+
+Port the LLT cutoff/cohesion law from modelling commit 27a0f6f762a680f9b9dd2a40b82bb728da08f3a1. Use the repeated-eigenvalue spectral limit, preserve tensor-norm history through the complete apex flow cone, and default to the consistent cohesion derivative. Cache validated environment configuration with pthread_once, including builds without Fortran OpenMP.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/Makefile.inc  |   1 +
+ src/mccutoff.c    |  69 ++++++
+ src/mohrcoulomb.f | 558 +++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 627 insertions(+), 1 deletion(-)
+ create mode 100644 src/mccutoff.c
+
+diff --git a/src/Makefile.inc b/src/Makefile.inc
+index 82ebb1b..0eb39d9 100644
+--- a/src/Makefile.inc
++++ b/src/Makefile.inc
+@@ -1074,6 +1074,7 @@ multi_rectv.c \
+ multi_scal.c \
+ erosion.c \
+ erodingcontact.c \
++mccutoff.c \
+ riksstop.c \
+ nonlingeo.c \
+ objectivemain_se.c \
+diff --git a/src/mccutoff.c b/src/mccutoff.c
+new file mode 100644
+index 0000000..ebaaa5c
+--- /dev/null
++++ b/src/mccutoff.c
+@@ -0,0 +1,69 @@
++/* Process-wide, thread-safe Rankine configuration, GPL-2.0-or-later. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <ctype.h>
++#include <errno.h>
++#include <math.h>
++#include <pthread.h>
++#include "CalculiX.h"
++
++static pthread_once_t initialized=PTHREAD_ONCE_INIT;
++static pthread_mutex_t failure_lock=PTHREAD_MUTEX_INITIALIZER;
++static double absolute_cap=0.,cohesion_ratio=0.;
++static ITG mode=0,consistent=1,failures=0;
++static void cutoff_error(const char *message){
++  fprintf(stderr,"\n *ERROR in MOHR COULOMB tension cutoff: %s\n",message);exit(201);
++}
++static const char *setting(const char *name){
++  const char *value=getenv(name);
++  if(!value) return NULL;
++  while(isspace((unsigned char)*value)) value++;
++  return *value?value:NULL;
++}
++static double number(const char *value,const char *name){
++  char *end,*normalized;double result;size_t i,length=strlen(value);
++  normalized=malloc(length+1);
++  if(!normalized) cutoff_error("configuration allocation failed");
++  for(i=0;i<=length;i++){
++    unsigned char ch=value[i];
++    if(ch&&!isdigit(ch)&&!isspace(ch)&&!strchr(".+-eEdD",ch)) cutoff_error(name);
++    normalized[i]=(ch=='d'||ch=='D')?'e':ch;
++  }
++  errno=0;result=strtod(normalized,&end);
++  if(end==normalized||errno||!isfinite(result)||result<0.) cutoff_error(name);
++  while(isspace((unsigned char)*end)) end++;
++  if(*end) cutoff_error(name);
++  free(normalized);return result;
++}
++static void initialize_cutoff(void){
++  const char *absolute=setting("CCX_MC_TCUT"),*ratio=setting("CCX_MC_TCUT_RATIO");
++  const char *tangent=setting("CCX_MC_SOFT_TANGENT");
++  if(absolute&&ratio) cutoff_error("set CCX_MC_TCUT or CCX_MC_TCUT_RATIO, not both");
++  if(absolute){
++    absolute_cap=number(absolute,"invalid CCX_MC_TCUT");mode=1;
++    printf(" LLT M-C tension cut-off: sigma_t = %.17g\n",absolute_cap);
++  }
++  if(ratio){
++    cohesion_ratio=number(ratio,"invalid CCX_MC_TCUT_RATIO");mode=2;
++    printf(" LLT M-C tension cut-off: sigma_t/c = %.17g\n",cohesion_ratio);
++  }
++  if(tangent){
++    if(*tangent!='0'&&*tangent!='1') cutoff_error("CCX_MC_SOFT_TANGENT must be 0 or 1");
++    consistent=*tangent++-'0';
++    while(isspace((unsigned char)*tangent)) tangent++;
++    if(*tangent) cutoff_error("CCX_MC_SOFT_TANGENT must be 0 or 1");
++  }
++  if(mode&&consistent) printf(" LLT M-C softening: consistent tangent\n");
++}
++void FORTRAN(mccutoffconfig,(double *absolute,double *ratio,ITG *cap_mode,ITG *tangent)){
++  if(pthread_once(&initialized,initialize_cutoff)) cutoff_error("configuration initialization failed");
++  *absolute=absolute_cap;*ratio=cohesion_ratio;*cap_mode=mode;*tangent=consistent;
++}
++void FORTRAN(mccutofffailure,(ITG *element,ITG *point)){
++  pthread_mutex_lock(&failure_lock);
++  if(failures<20) printf(" LLT M-C tension cut-off: no return found el %" ITGFORMAT
++                         " ip %" ITGFORMAT " (cutback)\n",*element,*point);
++  if(failures<20) failures++;
++  pthread_mutex_unlock(&failure_lock);
++}
+diff --git a/src/mohrcoulomb.f b/src/mohrcoulomb.f
+index 5a482ef..d77aaa4 100644
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -68,7 +68,21 @@
+ !     
+       real*8 sbtol,skew(15)
+ !
++!     LLT tension cut-off + cohesion softening (issues 017/021,
++!     ported onto release 0001-0007 in issue 027)
++!
++      integer llt_tcon,llt_lsoft,llt_icons,iok
++      real*8 llt_tcut,llt_trat,stcur,dep3(3,3),llt_c0,llt_dc0,
++     &     llt_cfac,llt_dep
++!     
+       skew=0.d0
++!
++!     Configuration is cached by pthread_once in mccutoff.c. This also
++!     works with the pthread stress driver when Fortran OpenMP is disabled.
++!     The consistent softening derivative is the default; the environment
++!     switch retains the old tangent only for explicit diagnosis.
++!
++      call mccutoffconfig(llt_tcut,llt_trat,llt_tcon,llt_icons)
+ !
+       kal=reshape((/1,1,2,2,3,3,1,2,1,3,2,3/),(/2,6/))
+ !     
+@@ -165,7 +179,35 @@
+       enddo
+ !
+       ftrial=xk*sb(1)-sb(3)-2.d0*fiso*dsqrt(xk)
+-      if((ftrial.le.1.d-10).or.(ielas.eq.1).or.(dtime.lt.1.d-30)) then
++      stcur=llt_tcut
++      if(llt_tcon.eq.2) stcur=llt_trat*fiso
++!
++!     LLT softening: non-constant cohesion table (cut-off branch);
++!     st = llt_cfac*c, in absolute mode scaled with c/c(p=0)
++!
++      llt_lsoft=0
++      if(llt_tcon.ne.0) then
++        do i=2,niso
++          if(yiso(i).ne.yiso(1)) llt_lsoft=1
++        enddo
++        if(llt_lsoft.eq.1) then
++          if(llt_tcon.eq.2) then
++            llt_cfac=llt_trat
++          else
++            call llt_ctab(xiso,yiso,niso,0.d0,llt_c0,llt_dc0)
++            if(llt_c0.le.0.d0) then
++              write(*,*) '*ERROR LLT M-C softening: cohesion at',
++     &             ' zero plastic strain must be positive'
++              call exit(201)
++            endif
++            llt_cfac=llt_tcut/llt_c0
++          endif
++          stcur=llt_cfac*fiso
++        endif
++      endif
++      if(((ftrial.le.1.d-10).and.((llt_tcon.eq.0).or.
++     &     (sb(1)-stcur.le.1.d-10))).or.(ielas.eq.1).or.
++     &     (dtime.lt.1.d-30)) then
+ !     
+ !     updating the plastic fields
+ !     
+@@ -201,6 +243,65 @@
+         return
+       endif
+ !     
++!     LLT tension cut-off: own principal-space return (perfect
++!     plasticity or cohesion softening).  iok=1: joins the release
++!     back-transformation at 790 (full tangent, skew part kept);
++!     The full M-C apex cone also uses the cutoff law's tensor-norm
++!     history and consistent cohesion root. iok=0 requests cutback.
++!
++      if(llt_tcon.ne.0) then
++        if(llt_lsoft.eq.0) then
++          call llt_mctcut(sb,xk,xm,yiso(1),stcur,um2,al,sc,dep3,
++     &         iok)
++        else
++          call llt_mcsoft(sb,xk,xm,xiso,yiso,niso,epini,llt_cfac,
++     &         um2,al,ee,un,llt_icons,sc,dep3,iok)
++        endif
++        if(iok.eq.0) then
++          call mccutofffailure(iel,iint)
++          pnewdt=0.25d0
++          return
++        endif
++        if(iok.eq.1) then
++          do i=4,6
++            sc(i)=0.d0
++          enddo
++          trs=0.d0
++          do i=1,3
++            dsig(i)=sb(i)-sc(i)
++            trs=trs+dsig(i)
++          enddo
++          llt_dep=0.d0
++          do i=1,3
++            deps(i)=((1.d0+un)*dsig(i)-un*trs)/ee
++            llt_dep=llt_dep+deps(i)*deps(i)
++          enddo
++          ep=epini+dsqrt(2.d0*llt_dep/3.d0)
++          if(icmd.ne.3) then
++            do i=1,6
++              do j=1,6
++                stiff(i,j)=0.d0
++              enddo
++            enddo
++            do i=1,3
++              do j=1,3
++                stiff(i,j)=dep3(i,j)
++              enddo
++            enddo
++            call llt_shear(sb(1),sb(2),sc(1),sc(2),
++     &        (dep3(1,1)-dep3(1,2)-dep3(2,1)+dep3(2,2))/4.d0,
++     &        um,stiff(4,4))
++            call llt_shear(sb(1),sb(3),sc(1),sc(3),
++     &        (dep3(1,1)-dep3(1,3)-dep3(3,1)+dep3(3,3))/4.d0,
++     &        um,stiff(5,5))
++            call llt_shear(sb(2),sb(3),sc(2),sc(3),
++     &        (dep3(2,2)-dep3(2,3)-dep3(3,2)+dep3(3,3))/4.d0,
++     &        um,stiff(6,6))
++          endif
++          goto 790
++        endif
++      endif
++!
+ !     plastic deformation
+ !     
+ !     D.b for sector I
+@@ -658,6 +759,7 @@ c      write(*,*) 'mohrcoulomb ',iel,iint,iregion
+ !     
+ !     BACKTRANSFORMATION FROM PRINCIPAL AXES INTO GLOBAL AXES
+ !     
++ 790  continue
+       t(1,1)=z(1,1)*z(1,1)
+       t(1,2)=z(2,1)*z(2,1)
+       t(1,3)=z(3,1)*z(3,1)
+@@ -969,3 +1071,457 @@ c          write(*,*) (elas(i),i=16,21)
+       pnewdt=0.25d0
+       return
+       end
++!
++!     LLT (2026-11-17): Mohr-Coulomb + Rankine tension cut-off
++!
++      subroutine llt_mctcut(sb,xk,xm,coh,st,um2,al,sc,dep3,iok)
++!
++!     Return mapping for perfectly plastic Mohr-Coulomb (k=xk,
++!     flow m=xm, non-associated) with a tension cut-off
++!     sigma_i <= st (associated), in principal stress space,
++!     sb(1) >= sb(2) >= sb(3), tension positive.
++!     Planes f_p = a_p.s - r_p:
++!       1 MC13: k s1 - s3 - 2c sqrt(k)   2 MC23: k s2 - s3 - ...
++!       3 MC12: k s1 - s2 - ...          4,5,6: s1, s2, s3 - st
++!     Active sets are tried from the simplest; the first one with
++!     multipliers >= 0, no violated plane and the principal order
++!     kept is taken. If the cutoff permits the M-C apex, the complete
++!     six-plane flow-cone bounds also test that return. All returns
++!     retain the same tensor-norm plastic-history definition.
++!     dep3: consistent tangent (normal block, principal axes).
++!     iok=0: no admissible return found.
++!
++      implicit none
++      integer iok,is,n,p,q,i,j,ia(3),nset(11),iset(3,11),ising
++      real*8 sb(3),xk,xm,coh,st,um2,al,sc(3),dep3(3,3),a(3,6),
++     &     b(3,6),r(6),db(3,6),da(3,6),am(3,3),ai(3,3),dl(3),f,
++     &     tolf,scl,tra,trb,rhs(3),dlmax,sa,dep(3),trdep,totaldl,
++     &     conetol
++      data nset /1,1,2,2,2,2,3,3,3,3,3/
++      data iset /1,0,0, 4,0,0, 1,2,0, 1,3,0, 1,4,0, 4,5,0,
++     &     1,3,4, 1,4,5, 1,2,4, 4,5,6, 1,2,3/
++!
++      do p=1,6
++        do i=1,3
++          a(i,p)=0.d0
++          b(i,p)=0.d0
++        enddo
++      enddo
++      r(1)=2.d0*coh*dsqrt(xk)
++      r(2)=r(1)
++      r(3)=r(1)
++      a(1,1)=xk
++      a(3,1)=-1.d0
++      b(1,1)=xm
++      b(3,1)=-1.d0
++      a(2,2)=xk
++      a(3,2)=-1.d0
++      b(2,2)=xm
++      b(3,2)=-1.d0
++      a(1,3)=xk
++      a(2,3)=-1.d0
++      b(1,3)=xm
++      b(2,3)=-1.d0
++      do p=4,6
++        a(p-3,p)=1.d0
++        b(p-3,p)=1.d0
++        r(p)=st
++      enddo
++      do p=1,6
++        tra=a(1,p)+a(2,p)+a(3,p)
++        trb=b(1,p)+b(2,p)+b(3,p)
++        do i=1,3
++          da(i,p)=um2*a(i,p)+al*tra
++          db(i,p)=um2*b(i,p)+al*trb
++        enddo
++      enddo
++      scl=max(dabs(sb(1)),dabs(sb(3)),dabs(coh),1.d0)
++      tolf=1.d-9*scl
++!
++      do is=1,11
++        n=nset(is)
++        do p=1,n
++          ia(p)=iset(p,is)
++        enddo
++        do p=1,n
++          rhs(p)=-r(ia(p))
++          do i=1,3
++            rhs(p)=rhs(p)+a(i,ia(p))*sb(i)
++          enddo
++          do q=1,n
++            am(p,q)=0.d0
++            do i=1,3
++              am(p,q)=am(p,q)+a(i,ia(p))*db(i,ia(q))
++            enddo
++          enddo
++        enddo
++        call llt_inv3(am,ai,n,ising)
++        if(ising.eq.1) cycle
++        dlmax=0.d0
++        do p=1,n
++          dl(p)=0.d0
++          do q=1,n
++            dl(p)=dl(p)+ai(p,q)*rhs(q)
++          enddo
++          dlmax=max(dlmax,dabs(dl(p)))
++        enddo
++        do p=1,n
++          if(dl(p).lt.-1.d-8*dlmax) goto 100
++        enddo
++        do i=1,3
++          sc(i)=sb(i)
++          do p=1,n
++            sc(i)=sc(i)-dl(p)*db(i,ia(p))
++          enddo
++        enddo
++        do p=1,6
++          f=a(1,p)*sc(1)+a(2,p)*sc(2)+a(3,p)*sc(3)-r(p)
++          if(f.gt.tolf) goto 100
++        enddo
++        if((sc(1).lt.sc(2)-tolf).or.(sc(2).lt.sc(3)-tolf)) goto 100
++        do i=1,3
++          do j=1,3
++            dep3(i,j)=al
++            do p=1,n
++              do q=1,n
++                dep3(i,j)=dep3(i,j)-db(i,ia(p))*ai(p,q)*da(j,ia(q))
++              enddo
++            enddo
++          enddo
++          dep3(i,i)=dep3(i,i)+um2
++        enddo
++        iok=1
++        return
++ 100    continue
++      enddo
++!
++!     Full six-plane M-C apex cone when the cutoff permits the apex.
++!     The convex hull of permutations of (xm,0,-1) has trace xm-1,
++!     largest entry <= xm and smallest entry >= -1. Use those bounds,
++!     not an unconditional apex fallback. Keep the cutoff law's tensor-
++!     norm history definition at this return too; its softening root and
++!     derivative must use the same history as its other active sets.
++!
++      if(xk.gt.1.d0) then
++        sa=r(1)/(xk-1.d0)
++        if(st.ge.sa) then
++          trdep=(sb(1)+sb(2)+sb(3)-3.d0*sa)/(um2+3.d0*al)
++          do i=1,3
++            dep(i)=(sb(i)-sa-al*trdep)/um2
++          enddo
++          if(xm.gt.1.d0) then
++            totaldl=trdep/(xm-1.d0)
++            conetol=1.d-10*max(dabs(totaldl),maxval(dabs(dep)),
++     &         1.d-30)
++            if((totaldl.ge.0.d0).and.
++     &         (dep(1).le.xm*totaldl+conetol).and.
++     &         (dep(3).ge.-totaldl-conetol)) then
++              do i=1,3
++                sc(i)=sa
++                do j=1,3
++                  dep3(i,j)=0.d0
++                enddo
++              enddo
++              iok=1
++              return
++            endif
++          endif
++        endif
++      endif
++      iok=0
++      return
++      end
++!
++      subroutine llt_inv3(am,ai,n,ising)
++!
++!     inverse of the leading n x n block of am (n = 1, 2, 3)
++!
++      implicit none
++      integer n,ising,i,j
++      real*8 am(3,3),ai(3,3),det,sz
++      ising=0
++      sz=0.d0
++      do i=1,n
++        do j=1,n
++          sz=max(sz,dabs(am(i,j)))
++        enddo
++      enddo
++      if(n.eq.1) then
++        if(dabs(am(1,1)).le.1.d-12*sz) goto 200
++        ai(1,1)=1.d0/am(1,1)
++      elseif(n.eq.2) then
++        det=am(1,1)*am(2,2)-am(1,2)*am(2,1)
++        if(dabs(det).le.1.d-12*sz*sz) goto 200
++        ai(1,1)=am(2,2)/det
++        ai(1,2)=-am(1,2)/det
++        ai(2,1)=-am(2,1)/det
++        ai(2,2)=am(1,1)/det
++      else
++        det=am(1,1)*(am(2,2)*am(3,3)-am(2,3)*am(3,2))
++     &       -am(1,2)*(am(2,1)*am(3,3)-am(2,3)*am(3,1))
++     &       +am(1,3)*(am(2,1)*am(3,2)-am(2,2)*am(3,1))
++        if(dabs(det).le.1.d-12*sz*sz*sz) goto 200
++        ai(1,1)=(am(2,2)*am(3,3)-am(2,3)*am(3,2))/det
++        ai(1,2)=-(am(1,2)*am(3,3)-am(1,3)*am(3,2))/det
++        ai(1,3)=(am(1,2)*am(2,3)-am(1,3)*am(2,2))/det
++        ai(2,1)=-(am(2,1)*am(3,3)-am(2,3)*am(3,1))/det
++        ai(2,2)=(am(1,1)*am(3,3)-am(1,3)*am(3,1))/det
++        ai(2,3)=-(am(1,1)*am(2,3)-am(1,3)*am(2,1))/det
++        ai(3,1)=(am(2,1)*am(3,2)-am(2,2)*am(3,1))/det
++        ai(3,2)=-(am(1,1)*am(3,2)-am(1,2)*am(3,1))/det
++        ai(3,3)=(am(1,1)*am(2,2)-am(1,2)*am(2,1))/det
++      endif
++      return
++ 200  ising=1
++      return
++      end
++!
++      subroutine llt_shear(sa1,sa2,sc1,sc2,limit,um,g)
++!
++!     principal-axes shear stiffness (sc1-sc2)/(sa1-sa2)*um;
++!     repeated-eigenvalue limit from the returned normal tangent
++!
++      implicit none
++      real*8 sa1,sa2,sc1,sc2,limit,um,g
++      if(dabs(sa1-sa2).gt.1.d-10*max(dabs(sa1),dabs(sa2),1.d0)) then
++        g=(sc1-sc2)/(sa1-sa2)*um
++      else
++        g=limit
++      endif
++      return
++      end
++!
++!     LLT (2026-11-19): cohesion softening for the cut-off branch
++!
++      subroutine llt_ctab(xiso,yiso,niso,ep,c,dc)
++!
++!     cohesion c and slope dc/dp of the piecewise-linear table at
++!     equivalent plastic strain ep (constant outside the table),
++!     the same interpolation as the stock routine
++!
++      implicit none
++      integer niso,id
++      real*8 xiso(*),yiso(*),ep,c,dc
++      call ident(xiso,ep,niso,id)
++      if(id.eq.0) then
++        c=yiso(1)
++        dc=0.d0
++      elseif(id.eq.niso) then
++        c=yiso(niso)
++        dc=0.d0
++      else
++        dc=(yiso(id+1)-yiso(id))/(xiso(id+1)-xiso(id))
++        c=yiso(id)+dc*(ep-xiso(id))
++      endif
++      return
++      end
++!
++      subroutine llt_mcdp(sb,sc,ee,un,deps,dp)
++!
++!     plastic strain increment D^-1 (sb-sc) (principal axes) and
++!     its equivalent value sqrt(2/3 deps.deps), as stored as PEEQ
++!
++      implicit none
++      integer i
++      real*8 sb(3),sc(3),ee,un,deps(3),dp,dsig(3),trs,dep
++      trs=0.d0
++      do i=1,3
++        dsig(i)=sb(i)-sc(i)
++        trs=trs+dsig(i)
++      enddo
++      dep=0.d0
++      do i=1,3
++        deps(i)=((1.d0+un)*dsig(i)-un*trs)/ee
++        dep=dep+deps(i)*deps(i)
++      enddo
++      dp=dsqrt(2.d0*dep/3.d0)
++      return
++      end
++!
++      subroutine llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,
++     &     al,ee,un,c,sc,dep3,g,dp,iok)
++!
++!     g(c) = c - c_table(epini + dp(c)), dp(c) from the perfectly
++!     plastic return with cohesion c and st = cfac*c; dp = 0 when
++!     the trial stress is inside the surface of cohesion c (only
++!     possible for c > c_n, i.e. hardening)
++!
++      implicit none
++      integer niso,iok,i,j
++      real*8 sb(3),xk,xm,xiso(*),yiso(*),epini,cfac,um2,al,ee,un,
++     &     c,sc(3),dep3(3,3),g,dp,deps(3),ct,dct
++      if((xk*sb(1)-sb(3)-2.d0*c*dsqrt(xk).le.0.d0).and.
++     &     (sb(1)-cfac*c.le.0.d0)) then
++        do i=1,3
++          sc(i)=sb(i)
++          do j=1,3
++            dep3(i,j)=al
++          enddo
++          dep3(i,i)=al+um2
++        enddo
++        iok=1
++        dp=0.d0
++        call llt_ctab(xiso,yiso,niso,epini,ct,dct)
++        g=c-ct
++        return
++      endif
++      call llt_mctcut(sb,xk,xm,c,cfac*c,um2,al,sc,dep3,iok)
++      if(iok.eq.0) return
++      call llt_mcdp(sb,sc,ee,un,deps,dp)
++      call llt_ctab(xiso,yiso,niso,epini+dp,ct,dct)
++      g=c-ct
++      return
++      end
++!
++      subroutine llt_mcsoft(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,
++     &     al,ee,un,icons,sc,dep3,iok)
++!
++!     Mohr-Coulomb + tension cut-off with cohesion c(p) from the
++!     table and st = cfac*c: root of g(c*) = c* - c(p_n+dp(c*))
++!     by Illinois regula falsi (bisection safeguard) in a bracket
++!     that always exists, [min c, c_n] or [c_n, max c].
++!     icons=1: consistent tangent correction (see apply_soft.py).
++!     iok=0: no return (cutback).
++!
++      implicit none
++      integer niso,icons,iok,i,j,it,iside,iokp,iokm
++      real*8 sb(3),xk,xm,xiso(*),yiso(*),epini,cfac,um2,al,ee,un,
++     &     sc(3),dep3(3,3),cn,dcn,cmin,cmax,ca,cb,ga,gb,cc,gc,dp,
++     &     tolc,wold,scp(3),scm(3),dum3(3,3),gdum,dpdum,dsdc(3),
++     &     deps(3),h,dc,dpde(3),dpdc,den,x(3),trx,cs
++!
++      cmin=yiso(1)
++      cmax=yiso(1)
++      do i=2,niso
++        cmin=min(cmin,yiso(i))
++        cmax=max(cmax,yiso(i))
++      enddo
++      tolc=1.d-12*max(dabs(cmin),dabs(cmax))
++      call llt_ctab(xiso,yiso,niso,epini,cn,dcn)
++      call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
++     &     un,cn,sc,dep3,gc,dp,iok)
++      if(iok.eq.0) return
++      cs=cn
++      if(dabs(gc).le.tolc) goto 50
++!     g(c_min) <= 0 and g(c_max) >= 0 (up to round-off) because the
++!     table values lie in [c_min, c_max]
++      if(gc.gt.0.d0) then
++        cb=cn
++        gb=gc
++        ca=cmin
++        cs=ca
++        call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,
++     &       ee,un,cs,sc,dep3,gc,dp,iok)
++        if(iok.eq.0) return
++        if(dabs(gc).le.tolc) goto 50
++        if(gc.gt.0.d0) then
++          iok=0
++          return
++        endif
++        ga=gc
++      else
++        ca=cn
++        ga=gc
++        cb=cmax
++        cs=cb
++        call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,
++     &       ee,un,cs,sc,dep3,gc,dp,iok)
++        if(iok.eq.0) return
++        if(dabs(gc).le.tolc) goto 50
++        if(gc.lt.0.d0) then
++          iok=0
++          return
++        endif
++        gb=gc
++      endif
++!
++!     bracket [ca,cb] with ga <= 0 <= gb
++!
++      iside=0
++      wold=cb-ca
++      do it=1,200
++        cc=cb-gb*(cb-ca)/(gb-ga)
++        if((cc.le.min(ca,cb)).or.(cc.ge.max(ca,cb))) then
++          cc=0.5d0*(ca+cb)
++        endif
++!       bisection when the bracket shrinks too slowly
++        if(mod(it,4).eq.0) then
++          if(dabs(cb-ca).gt.0.5d0*wold) cc=0.5d0*(ca+cb)
++          wold=dabs(cb-ca)
++        endif
++        call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
++     &       un,cc,sc,dep3,gc,dp,iok)
++        if(iok.eq.0) return
++        cs=cc
++        if((dabs(gc).le.tolc).or.(dabs(cb-ca).le.tolc)) goto 50
++        if(gc.lt.0.d0) then
++          ca=cc
++          ga=gc
++          if(iside.eq.-1) gb=0.5d0*gb
++          iside=-1
++        else
++          cb=cc
++          gb=gc
++          if(iside.eq.1) ga=0.5d0*ga
++          iside=1
++        endif
++      enddo
++      iok=0
++      return
++!
++!     converged at c* = cs; sc, dep3, dp belong to cs
++!
++ 50   continue
++      if((icons.eq.0).or.(iok.ne.1).or.(dp.le.0.d0)) return
++      call llt_ctab(xiso,yiso,niso,epini+dp,gdum,h)
++      if(h.eq.0.d0) return
++!
++!     consistent correction: dsig/dc by central differences
++!
++      dc=1.d-7*max(dabs(cs),1.d-3*max(dabs(cmin),dabs(cmax)))
++      call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
++     &     un,cs+dc,scp,dum3,gdum,dpdum,iokp)
++      call llt_mcsg(sb,xk,xm,xiso,yiso,niso,epini,cfac,um2,al,ee,
++     &     un,cs-dc,scm,dum3,gdum,dpdum,iokm)
++      if((iokp.ne.1).or.(iokm.ne.1)) then
++        iok=0
++        return
++      endif
++      do i=1,3
++        dsdc(i)=(scp(i)-scm(i))/(2.d0*dc)
++      enddo
++      call llt_mcdp(sb,sc,ee,un,deps,dpdum)
++!
++!     dp/deps_j = 2/(3 dp) deps.(e_j - D^-1 dep3(:,j))
++!
++      do j=1,3
++        trx=dep3(1,j)+dep3(2,j)+dep3(3,j)
++        do i=1,3
++          x(i)=((1.d0+un)*dep3(i,j)-un*trx)/ee
++        enddo
++        dpde(j)=-(deps(1)*x(1)+deps(2)*x(2)+deps(3)*x(3))
++        dpde(j)=dpde(j)+deps(j)
++        dpde(j)=2.d0*dpde(j)/(3.d0*dp)
++      enddo
++!
++!     dp/dc = -2/(3 dp) deps.D^-1 dsig/dc
++!
++      trx=dsdc(1)+dsdc(2)+dsdc(3)
++      dpdc=0.d0
++      do i=1,3
++        dpdc=dpdc-deps(i)*((1.d0+un)*dsdc(i)-un*trx)/ee
++      enddo
++      dpdc=2.d0*dpdc/(3.d0*dp)
++      den=1.d0-h*dpdc
++      if(dabs(den).le.64.d0*epsilon(1.d0)*
++     &   max(1.d0,dabs(h*dpdc))) then
++        iok=0
++        return
++      endif
++      do i=1,3
++        do j=1,3
++          dep3(i,j)=dep3(i,j)+dsdc(i)*h*dpde(j)/den
++        enddo
++      enddo
++      return
++      end
+-- 
+2.43.0
+

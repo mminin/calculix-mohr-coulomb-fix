@@ -1,0 +1,236 @@
+From a7450e7f3ae553ac92542ee172b6a2bb3757155b Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Thu, 26 Nov 2026 10:57:45 -0700
+Subject: [PATCH] Stop arc-length continuation at an accepted nodal
+ displacement
+
+Read optional node, DOF and signed displacement fields without changing solver ABI or restart layout. Validate the stopping DOF, reset per-step settings, and write terminal output even between regular output intervals. Evaluate both displacement and load-factor stops only after accepted increments.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/Makefile.inc |  1 +
+ src/nonlingeo.c  | 21 +++++++++++++++++++--
+ src/riks.h       | 41 +++++++++++++++++++++++++++++++++++++++++
+ src/riksstop.c   | 13 +++++++++++++
+ src/statics.f    | 25 +++++++++++++++++++++++--
+ 5 files changed, 97 insertions(+), 4 deletions(-)
+ create mode 100644 src/riksstop.c
+
+diff --git a/src/Makefile.inc b/src/Makefile.inc
+index f015554..8a8519d 100644
+--- a/src/Makefile.inc
++++ b/src/Makefile.inc
+@@ -1095,6 +1095,7 @@ multi_rect.c \
+ multi_rectv.c \
+ multi_scal.c \
+ erosion.c \
++riksstop.c \
+ nonlingeo.c \
+ objectivemain_se.c \
+ opmain.c \
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index 176daf3..8d4a530 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -898,6 +898,16 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+     for(i=0;i<*nmpc;i++) if(strcmp1(&labmpc[20*i]," ")!=0)
+       riks_error("this RIKS path supports linear equations only");
+     riks_init(&riks,neq[0],*nforc,*nload,*nbody,*tincf,jobnamec);
++    {
++      ITG stop_node,stop_dof,*mapped=NULL;double stop_value;
++      riks_stop_config(&stop_node,&stop_dof,&stop_value);
++      if(stop_node){
++        NNEW(mapped,ITG,*nk);
++        FORTRAN(map3dto1d2d_v,(vold,ipkon,mapped,kon,lakon,&mt,nk,ne,nactdof));
++      }
++      riks_set_stop(&riks,stop_node,stop_dof,stop_value,*nk,nactdof,mt,vold,ikmpc,*nmpc,mapped);
++      SFREE(mapped);
++    }
+     for(i=0;i<*nload;i++){
+       if(sideload[20*i]!='P'||sideload[20*i+1]<'1'||sideload[20*i+1]>'6'||
+          sideload[20*i+2]!=' ')
+@@ -1691,7 +1701,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   }
+   
+   while(((1.-theta>1.e-6)||(negpres==1)||(materialchange>0))&&
+-        (!riks.active||riks.max_factor<=0.||riks.factor<riks.max_factor)){
++        (!riks.active||!riks.stopped)){
+       
+     if(icutb==0){
+ 	  
+@@ -4021,8 +4031,15 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+ 
+     }
+ 
+-    if(riks.active&&(icutb==0))
++    if(riks.active&&(icutb==0)){
++      if(riks.stop_interpolated){
++        ITG *mapped;NNEW(mapped,ITG,*nk);
++        FORTRAN(map3dto1d2d_v,(vold,ipkon,mapped,kon,lakon,&mt,nk,ne,nactdof));
++        SFREE(mapped);
++      }
+       riks_accept(&riks,*istep,iinc,theta**tper,vold,vini,nactdofinv,mt,(*nforc>0?nodeforc[0]:nactdofinv[0]/mt+1),description);
++      if(riks.stopped) jprint=jout[0];
++    }
+ 
+     /* output */
+ 
+diff --git a/src/riks.h b/src/riks.h
+index 869ac9a..a54c1b8 100644
+--- a/src/riks.h
++++ b/src/riks.h
+@@ -4,6 +4,8 @@
+ 
+ typedef struct {
+   ITG active,n,nforce,nload,nbody,predictor_set,failed,distributed,reference_ready;
++  ITG stop_node,stop_dof,stop_direction,stop_interpolated,stopped;
++  double stop_value;
+   double factor,accepted_factor,arc,max_factor,stiffness,previous_dlambda;
+   double *force,*load,*body,*reference,*direction,*increment,*predictor,*previous,*weight;
+   FILE *file;
+@@ -12,6 +14,11 @@ typedef struct {
+ void FORTRAN(writeriks,(ITG *step,ITG *inc,double *arc,double *factor,
+                        double *stiffness));
+ 
++void FORTRAN(riksstopconfig,(ITG *node,ITG *dof,double *value));
++void riks_stop_config(ITG *node,ITG *dof,double *value);
++void FORTRAN(map3dto1d2d_v,(double *v,ITG *ipkon,ITG *inum,ITG *kon,
++  char *lakon,ITG *mt,ITG *nk,ITG *ne,ITG *nactdof));
++
+ static void riks_error(const char *message){
+   fprintf(stderr,"\n *ERROR in STATIC,RIKS: %s\n",message);
+   exit(201);
+@@ -50,6 +57,30 @@ static void riks_init(Riks *r,ITG n,ITG nforce,ITG nload,ITG nbody,double max_fa
+   fprintf(r->file,"# step increment arc_length load_factor stiffness_parameter monitor_node ux uy uz\n");
+ }
+ 
++static void riks_set_stop(Riks *r,ITG node,ITG dof,double value,
++                          ITG nk,const ITG *nactdof,ITG mt,const double *u,
++                          const ITG *ikmpc,ITG nmpc,const ITG *interpolated){
++  double initial;ITG lower=0,upper=nmpc,key,middle;
++  if(node==0) return;
++  if(node<1||node>nk||dof<1||dof>3)
++    riks_error("invalid displacement stopping node or DOF");
++  if(!isfinite(value)) riks_error("displacement stopping value must be finite");
++  key=8*(node-1)+dof;
++  while(lower<upper){
++    middle=lower+(upper-lower)/2;
++    if(ikmpc[middle]<key) lower=middle+1;else upper=middle;
++  }
++  r->stop_interpolated=interpolated&&interpolated[node-1]>0;
++  if(nactdof[mt*(node-1)+dof]<=0&&
++     (lower==nmpc||ikmpc[lower]!=key)&&!r->stop_interpolated)
++    riks_error("displacement stop requires a mechanical DOF, linear MPC or interpolated node");
++  initial=u[mt*(node-1)+dof];
++  if(!isfinite(initial)||value==initial)
++    riks_error("displacement stopping value must differ from the starting displacement");
++  r->stop_node=node;r->stop_dof=dof;r->stop_value=value;
++  r->stop_direction=value>initial?1:-1;
++}
++
+ static void riks_loads(Riks *r,const double *oldforce,double *force,
+                        const double *oldload,double *load,
+                        const double *oldbody,double *body,const ITG *kind){
+@@ -140,6 +171,7 @@ static void riks_accept(Riks *r,ITG step,ITG inc,double arc,
+                         const double *u,const double *initial,
+                         const ITG *inverse,ITG mt,ITG monitor,char *description){
+   ITG i;double delta=r->factor-r->accepted_factor;
++  if(r->stop_node) monitor=r->stop_node;
+   riks_displacement(r,u,initial,inverse,mt);
+   if(fabs(sqrt(riks_dot(r,r->increment,r->increment))-r->arc)>
+      1.e-7*fmax(r->arc,1.e-20)) riks_error("accepted state violates the arc constraint");
+@@ -153,6 +185,15 @@ static void riks_accept(Riks *r,ITG step,ITG inc,double arc,
+   fflush(r->file);
+   printf(" RIKS arc %.12g load factor %.12g stiffness %.12g\n\n",arc,r->factor,r->stiffness);
+   FORTRAN(writeriks,(&step,&inc,&arc,&r->factor,&r->stiffness));
++  if(r->max_factor>0.&&r->factor>=r->max_factor) r->stopped=1;
++  if(r->stop_node){
++    double displacement=u[mt*(r->stop_node-1)+r->stop_dof];
++    if(r->stop_direction*(displacement-r->stop_value)>=0.){
++      r->stopped=1;
++      printf(" RIKS displacement stop at node %" ITGFORMAT " DOF %" ITGFORMAT
++             ": %.17g reaches %.17g\n",r->stop_node,r->stop_dof,displacement,r->stop_value);
++    }
++  }
+   snprintf(description,13,"L%+.4E",r->factor);
+ }
+ 
+diff --git a/src/riksstop.c b/src/riksstop.c
+new file mode 100644
+index 0000000..98e9cb3
+--- /dev/null
++++ b/src/riksstop.c
+@@ -0,0 +1,13 @@
++/* Per-step Riks input settings, GPL-2.0-or-later.
++   Input is read on the main thread; parallel element workers only read the
++   initialized Riks execution context. No solver ABI or restart layout changes. */
++#include <stdio.h>
++#include "CalculiX.h"
++static ITG stop_node=0,stop_dof=0;
++static double stop_value=0.;
++void FORTRAN(riksstopconfig,(ITG *node,ITG *dof,double *value)){
++  stop_node=*node;stop_dof=*dof;stop_value=*value;
++}
++void riks_stop_config(ITG *node,ITG *dof,double *value){
++  *node=stop_node;*dof=stop_dof;*value=stop_value;
++}
+diff --git a/src/statics.f b/src/statics.f
+index d38856c..73b9573 100644
+--- a/src/statics.f
++++ b/src/statics.f
+@@ -48,15 +48,17 @@
+      &  iline,ipol,inl,ipoinp(2,*),inp(3,*),ithermal(*),ics(*),iexpl,
+      &  istartset(*),iendset(*),ialset(*),ipompc(*),nodempc(3,*),
+      &  nmpc,nmpc_,ikmpc(*),ilmpc(*),mpcfree,nset,mcs,ipoinpc(0:*),
+-     &  nef,iaxial,nelcon(2,*),nmat,ier
++     &  nef,iaxial,nelcon(2,*),nmat,ier,stopnode,stopdof
+ !
+-      real*8 tinc,tper,tmin,tmax,cs(18,*),coefmpc(*),ttime,tincf
++      real*8 tinc,tper,tmin,tmax,cs(18,*),coefmpc(*),ttime,tincf,
++     &  stopvalue
+ !
+       idrct=0
+       tmin=0.d0
+       tmax=0.d0
+       timereset=.false.
+       riks=.false.
++      call riksstopconfig(0,0,0.d0)
+ !
+       if(istep.lt.1) then
+          write(*,*) '*ERROR reading *STATIC: *STATIC can only be used'
+@@ -222,6 +224,21 @@ c            tmin=1.d-5
+          return
+       endif
+ !
++      if(riks.and.((textpart(6).ne.' ').or.
++     &   (textpart(7).ne.' ').or.(textpart(8).ne.' '))) then
++        if((textpart(6).eq.' ').or.(textpart(7).eq.' ').or.
++     &     (textpart(8).eq.' ')) goto 910
++        read(textpart(6)(1:20),'(i20)',iostat=istat) stopnode
++        if(istat.ne.0) goto 910
++        read(textpart(7)(1:20),'(i20)',iostat=istat) stopdof
++        if(istat.ne.0) goto 910
++        read(textpart(8)(1:20),'(f20.0)',iostat=istat) stopvalue
++        if(istat.ne.0) goto 910
++        if((stopnode.le.0).or.(stopdof.lt.1).or.(stopdof.gt.3))
++     &    goto 910
++        call riksstopconfig(stopnode,stopdof,stopvalue)
++      endif
++!     
+       if(tper.lt.0.d0) then
+          write(*,*) '*ERROR reading *STATIC: step size is negative'
+          ier=1
+@@ -279,6 +296,10 @@ c            tmin=1.d-5
+      &     ipoinp,inp,ipoinpc)
+ !
+       return
++ 910  write(*,*) '*ERROR: RIKS displacement stop requires',
++     &  ' a node, DOF 1-3 and displacement value'
++      ier=1
++      return
+       end
+ 
+ 
+-- 
+2.43.0
+

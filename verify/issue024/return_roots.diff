@@ -1,0 +1,143 @@
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -2208,6 +2208,9 @@
+       enddo
+       fmc=af(1,1)*x(1)+af(3,1)*x(3)-coh
+       fcap=x(1)-st
++!     Active surfaces require equality, not only admissible stresses.
++      if((iset.ne.2).and.(dabs(fmc).gt.tol)) return
++      if((iset.ne.1).and.(dabs(fcap).gt.tol)) return
+       if((iset.eq.2).and.(fmc.gt.tol)) return
+       if((iset.eq.1).and.(ncap.eq.1).and.(fcap.gt.tol)) return
+       if((x(1)-x(2).lt.-tol).or.(x(2)-x(3).lt.-tol)) return
+@@ -2224,7 +2227,7 @@
+       subroutine llt_mwnest(sb,nact,kind,dm,af,bf,par,scale,x,iok)
+ !
+       implicit none
+-      integer nact,kind(2),iok,i,it,iside,iokr
++      integer nact,kind(2),iok,i,it,iside,iokr,ls
+       real*8 sb(3),dm(3,3),af(3,2),bf(2),par(4,2),scale,x(5),s(3),
+      &     sa(3),g(3),a,b,fa,fb,c,fc,dl2,d2a,d2b,wold
+ !
+@@ -2265,10 +2268,16 @@
+       fb=fa
+       d2b=d2a
+       do it=1,60
++        do i=1,3
++          s(i)=sa(i)
++        enddo
+         call llt_mwroot1(sb,2,1,b,dm,af,bf,par,scale,d2b,s,iokr)
+-!       iokr = 2: the cap is no longer violated, i.e. both multipliers
+-!       positive is impossible from here on
+-        if(iokr.ne.1) return
++!       The positive-multiplier branch can end beyond the root.
++        if(iokr.ne.1) then
++          b=0.5d0*(a+b)
++          if(b.le.a) return
++          cycle
++        endif
+         fb=(af(1,1)*s(1)+af(3,1)*s(3)-bf(1))/scale
+         if(fb.le.0.d0) exit
+         a=b
+@@ -2296,10 +2305,16 @@
+           if(b-a.gt.0.5d0*wold) c=0.5d0*(a+b)
+           wold=b-a
+         endif
+-        do i=1,3
+-          s(i)=sa(i)
+-        enddo
+-        call llt_mwroot1(sb,2,1,c,dm,af,bf,par,scale,dl2,s,iokr)
++!       Retry failed refinement closer to the converged lower endpoint.
++        do ls=1,40
++          do i=1,3
++            s(i)=sa(i)
++          enddo
++          call llt_mwroot1(sb,2,1,c,dm,af,bf,par,scale,dl2,s,iokr)
++          if(iokr.eq.1) exit
++          c=0.5d0*(a+c)
++          if(c.le.a) return
++        enddo
+         if(iokr.ne.1) return
+         fc=(af(1,1)*s(1)+af(3,1)*s(3)-bf(1))/scale
+         if(fc.gt.0.d0) then
+@@ -2336,7 +2351,7 @@
+      &     dl,s,iok)
+ !
+       implicit none
+-      integer kk,kfix,iok,i,it,iside,iokr,nact,kind(2)
++      integer kk,kfix,iok,i,it,iside,iokr,nact,kind(2),ls
+       real*8 sb(3),dlfix,dm(3,3),af(3,2),bf(2),par(4,2),scale,dl,
+      &     s(3),sa(3),a,b,c,fa,fb,fc,dls(2),g(3),den,wold
+ !
+@@ -2371,9 +2386,17 @@
+       b=fa*scale/den
+       fb=fa
+       do it=1,60
++        do i=1,3
++          s(i)=sa(i)
++        enddo
+         dls(1)=b
+         call llt_mwin(sb,dls,nact,kind,dm,par,scale,s,iokr)
+-        if(iokr.eq.0) return
++!       A failed expansion need not exclude a root before that trial.
++        if(iokr.eq.0) then
++          b=0.5d0*(a+b)
++          if(b.le.a) return
++          cycle
++        endif
+         fb=(af(1,kk)*s(1)+af(2,kk)*s(2)+af(3,kk)*s(3)-bf(kk))/scale
+         if(fb.le.0.d0) exit
+         a=b
+@@ -2396,11 +2419,17 @@
+           if(b-a.gt.0.5d0*wold) c=0.5d0*(a+b)
+           wold=b-a
+         endif
+-        do i=1,3
+-          s(i)=sa(i)
+-        enddo
+-        dls(1)=c
+-        call llt_mwin(sb,dls,nact,kind,dm,par,scale,s,iokr)
++!       Retry failed refinement closer to the converged lower endpoint.
++        do ls=1,40
++          do i=1,3
++            s(i)=sa(i)
++          enddo
++          dls(1)=c
++          call llt_mwin(sb,dls,nact,kind,dm,par,scale,s,iokr)
++          if(iokr.eq.1) exit
++          c=0.5d0*(a+c)
++          if(c.le.a) return
++        enddo
+         if(iokr.eq.0) return
+         fc=(af(1,kk)*s(1)+af(2,kk)*s(2)+af(3,kk)*s(3)-bf(kk))/scale
+         if(fc.gt.0.d0) then
+@@ -2436,7 +2465,8 @@
+      &     aj(5,5),b(5,3),st(3),rt(3),rnt,step,dx(3),hstep
+ !
+       iok=0
+-      hstep=1.d-6*scale
++      hstep=1.d-6*max(dabs(s(1)),dabs(s(2)),dabs(s(3)),
++     &     1.d-6*scale)
+       call llt_mwinres(sb,dls,nact,kind,dm,par,scale,s,r,rn,aj,
+      &     hstep,1,iok)
+       if(iok.eq.0) return
+@@ -2495,6 +2525,9 @@
+      &     aj(5,5),hstep,g(3),gp(3),gm(3),sw(3),h
+ !
+       iok=1
++!     Differentiate local curvature on the returned-stress scale.
++      hstep=1.d-6*max(dabs(s(1)),dabs(s(2)),dabs(s(3)),
++     &     1.d-6*scale)
+       do i=1,3
+         r(i)=(s(i)-sb(i))/scale
+         do j=1,3
+@@ -2559,7 +2592,8 @@
+       do i=1,3
+         aj(i,i)=1.d0
+       enddo
+-      hstep=1.d-6*scale
++      hstep=1.d-6*max(dabs(s(1)),dabs(s(2)),dabs(s(3)),
++     &     1.d-6*scale)
+       do k=1,nact
+         kk=kind(k)
+         call llt_mwgrad(s,par(1,kk),g,iok)

@@ -1,0 +1,44 @@
+From 0fca8f8d63d1057aa9b1361d176c68f29376d87a Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Tue, 24 Nov 2026 14:38:05 -0700
+Subject: [PATCH] Use the full Mohr-Coulomb tangent in implicit dynamics too
+
+Extend material skew detection and continuum skew assembly to small-strain implicit dynamic steps. Reuse the existing asymmetric mass, damping and effective-stiffness path; explicit steps retain their existing treatment.
+
+AI-assisted-by: OpenAI Codex (GPT-6)
+---
+ src/mafillsmas.f | 3 ++-
+ src/nonlingeo.c  | 3 ++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/mafillsmas.f b/src/mafillsmas.f
+index 2f6dc50..1b1fc62 100644
+--- a/src/mafillsmas.f
++++ b/src/mafillsmas.f
+@@ -120,7 +120,8 @@
+           endif
+ !     
+           elseif((lakon(i)(1:1).eq.'C').and.
+-     &           (nmethod.eq.1).and.(iperturb(2).eq.0)) then
++     &           ((nmethod.eq.1).or.((nmethod.eq.4).and.
++     &           (iexpl.le.1))).and.(iperturb(2).eq.0)) then
+             mcpass=0
+             do ilmc=1,mi(3)
+               imatmc=ielmat(ilmc,i)
+diff --git a/src/nonlingeo.c b/src/nonlingeo.c
+index f442d93..98f63ba 100644
+--- a/src/nonlingeo.c
++++ b/src/nonlingeo.c
+@@ -428,7 +428,8 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
+   /* Small-strain non-associated M-C needs its full material Jacobian.
+      Scan active continuum materials, including temperature table rows.
+      The comparison switch retains the old symmetric solve for diagnosis. */
+-  if((*nmethod==1)&&(iperturb[1]==0)&&
++  if(((*nmethod==1)||((*nmethod==4)&&(*iexpl<=1)))&&
++     (iperturb[1]==0)&&
+      !(getenv("CCX_MC_SYMMETRIC_TANGENT")&&
+        strcmp(getenv("CCX_MC_SYMMETRIC_TANGENT"),"1")==0)){
+     for(i=0;i<*ne;i++){
+-- 
+2.43.0
+

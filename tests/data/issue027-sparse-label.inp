@@ -1,0 +1,66 @@
+** Issue 027: a current plastic tangent cannot bound elastic unloading.
+** One unit C3D8, top x DOFs tied by MPCs; E=1000, nu=.25, G=400.
+** Deliberately overstressed initial shear 1.2 selects a plastic trial tangent.
+** The applied total shear force .5 has an admissible elastic end state:
+** top ux=(.5-1.2)/400=-.00175; sigma_xz=.5; plastic state zero.
+** No retries: failure to equilibrate must remain a native failure.
+*NODE,NSET=Nall
+1, 0, 0, 0
+2, 1, 0, 0
+3, 1, 1, 0
+4, 0, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 1, 1, 1
+8, 0, 1, 1
+*ELEMENT,TYPE=C3D8,ELSET=Eall
+7,1,2,3,4,5,6,7,8
+*NSET,NSET=Top
+5,6,7,8
+*MATERIAL,NAME=MC
+*ELASTIC
+1000.,0.25
+*MOHR COULOMB
+30.,30.
+*MOHR COULOMB HARDENING
+1.,0.
+1.1,1.
+*SOLID SECTION,ELSET=Eall,MATERIAL=MC
+*BOUNDARY
+Nall,2,3,0.
+1,1,1,0.
+2,1,1,0.
+3,1,1,0.
+4,1,1,0.
+*EQUATION
+2
+6,1,1.,5,1,-1.
+*EQUATION
+2
+7,1,1.,5,1,-1.
+*EQUATION
+2
+8,1,1.,5,1,-1.
+*INITIAL CONDITIONS,TYPE=STRESS
+7,1,0.,0.,0.,0.,1.2,0.
+7,2,0.,0.,0.,0.,1.2,0.
+7,3,0.,0.,0.,0.,1.2,0.
+7,4,0.,0.,0.,0.,1.2,0.
+7,5,0.,0.,0.,0.,1.2,0.
+7,6,0.,0.,0.,0.,1.2,0.
+7,7,0.,0.,0.,0.,1.2,0.
+7,8,0.,0.,0.,0.,1.2,0.
+*STEP,INC=100
+*STATIC,RELAXATION,RATIO=1e-8,STEPS=2000
+1.,1.,1e-6,1.
+*CONTROLS,PARAMETERS=TIME INCREMENTATION
+4,8,9,16,10,4,0,0
+
+*CLOAD
+5,1,0.5
+*NODE PRINT,NSET=Top
+U
+*EL PRINT,ELSET=Eall
+S,PEEQ
+*RESTART, WRITE, FREQUENCY=1
+*END STEP

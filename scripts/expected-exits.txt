@@ -1,0 +1,4 @@
+# Upstream examples whose solver exit code is not 0 by design, per target. Only this exact
+# code is accepted for that job; its outputs are still checked against the references.
+# target  job       exit  reason
+2.21      beamnoan  201   *NO ANALYSIS ends in nonlingeo.c's nmethod==0 branch with FORTRAN(stop), i.e. exit(201); master returns 0 there

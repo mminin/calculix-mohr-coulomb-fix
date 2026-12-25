@@ -1,0 +1,107 @@
+From d54b1f5cf518d7432f1dfd54f29213bc519c8738 Mon Sep 17 00:00:00 2001
+From: Mikhail Minin <mminin2010@gmail.com>
+Date: Sun, 22 Nov 2026 14:39:45 -0700
+Subject: [PATCH] mohrcoulomb.f: shear tangent for equal principal stresses
+
+The shear terms of the tangent in principal axes are computed as
+um*(sc(i)-sc(j))/(sb(i)-sb(j)) in every return region. When two trial
+principal stresses are equal, as in uniaxial stress (sb(2) = sb(3)), this
+is 0/0. The resulting NaN reaches SPOOLES, which writes "matrix found to be
+singular" to spooles.out only and calls exit(-1): ccx stops with exit code
+255 and no message at the first yielding increment of a uniaxial tension
+test. With eigenvalues that differ only by round-off, the quotient is an
+arbitrary number instead (0, 2*um and negative values were seen).
+
+Compute the three shear terms once, after the region branch, and use the
+limit of the quotient, (D(i,i)+D(j,j)-D(i,j)-D(j,i))/4 of the normal block
+D in principal axes, when |sb(i)-sb(j)| <= 1e-10*max|sb|. In the elastic
+case this is um; for a return to the edge sigma2 = sigma3 it is 0, the
+consistent value.
+
+Backport to CalculiX 2.21 of the same change for master.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/mohrcoulomb.f | 35 +++++++++++++++++++++++------------
+ 1 file changed, 23 insertions(+), 12 deletions(-)
+
+diff --git a/src/mohrcoulomb.f b/src/mohrcoulomb.f
+index c4bb567..58bb0e8 100644
+--- a/src/mohrcoulomb.f
++++ b/src/mohrcoulomb.f
+@@ -52,6 +52,8 @@
+      &     h6(2),dh6(2,2),dlambdar(3),ddlambdar(3),hr(3),dhr(3,3),
+      &     a(3,3),b(3,3),a1(3),da2(3),t(6,6),dum(6,6),dum1,ya(3,3,3,3)
+ !     
++      real*8 sbtol
++!
+       kal=reshape((/1,1,2,2,3,3,1,2,1,3,2,3/),(/2,6/))
+ !     
+       kel=reshape((/1,1,1,1,1,1,2,2,2,2,2,2,1,1,3,3,2,2,3,3,3,3,3,3,
+@@ -370,9 +372,6 @@ c      write(*,*) 'mohrcoulomb ',iel,iint,iregion
+             enddo
+           enddo
+         endif
+-        stiff(4,4)=(sc(1)-sc(2))/(sb(1)-sb(2))*um
+-        stiff(5,5)=(sc(1)-sc(3))/(sb(1)-sb(3))*um
+-        stiff(6,6)=(sc(2)-sc(3))/(sb(2)-sb(3))*um
+ !     
+       elseif(iregion.eq.2) then
+         iloop=0
+@@ -492,9 +491,6 @@ c      write(*,*) 'mohrcoulomb ',iel,iint,iregion
+               stiff(i,j)=0.d0
+             enddo
+           enddo
+-          stiff(4,4)=(sc(1)-sc(2))/(sb(1)-sb(2))*um
+-          stiff(5,5)=(sc(1)-sc(3))/(sb(1)-sb(3))*um
+-          stiff(6,6)=(sc(2)-sc(3))/(sb(2)-sb(3))*um
+         endif
+       elseif(iregion.eq.3) then
+         iloop=0
+@@ -614,9 +610,6 @@ c      write(*,*) 'mohrcoulomb ',iel,iint,iregion
+               stiff(i,j)=0.d0
+             enddo
+           enddo
+-          stiff(4,4)=(sc(1)-sc(2))/(sb(1)-sb(2))*um
+-          stiff(5,5)=(sc(1)-sc(3))/(sb(1)-sb(3))*um
+-          stiff(6,6)=(sc(2)-sc(3))/(sb(2)-sb(3))*um
+         endif
+       else
+ !     
+@@ -790,12 +783,30 @@ c      write(*,*) 'mohrcoulomb ',iel,iint,iregion
+               stiff(i,j)=0.d0
+             enddo
+           enddo
+-          stiff(4,4)=(sc(1)-sc(2))/(sb(1)-sb(2))*um
+-          stiff(5,5)=(sc(1)-sc(3))/(sb(1)-sb(3))*um
+-          stiff(6,6)=(sc(2)-sc(3))/(sb(2)-sb(3))*um
+         endif
+       endif
+ !     
++!
++!     shear terms of the tangent in principal axes:
++!     um*(sc(i)-sc(j))/(sb(i)-sb(j)).  For equal trial eigenvalues
++!     (e.g. uniaxial stress, sb(2)=sb(3)) this is 0/0; the limit
++!     of the quotient, (D(i,i)+D(j,j)-D(i,j)-D(j,i))/4 with D the
++!     normal block in principal axes, is used instead
++!
++      if(icmd.ne.3) then
++        sbtol=1.d-10*max(dabs(sb(1)),dabs(sb(3)))
++        do k=4,6
++          i=kal(1,k)
++          j=kal(2,k)
++          if(dabs(sb(i)-sb(j)).gt.sbtol) then
++            stiff(k,k)=(sc(i)-sc(j))/(sb(i)-sb(j))*um
++          else
++            stiff(k,k)=(stiff(i,i)+stiff(j,j)-stiff(i,j)
++     &           -stiff(j,i))/4.d0
++          endif
++        enddo
++      endif
++!     
+ !     BACKTRANSFORMATION FROM PRINCIPAL AXES INTO GLOBAL AXES
+ !     
+       t(1,1)=z(1,1)*z(1,1)
+-- 
+2.43.0
+
